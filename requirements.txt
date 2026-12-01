@@ -1,12 +1,16 @@
 duckdb==1.5.4
 lxml==6.1.1
+mcp==1.30.0
 numpy==2.4.6
+openai==2.54.0
 pandas==3.0.3
 plotly==6.8.0
 polars==1.42.1
+pydantic==2.14.4
 pyportfolioopt==1.6.0
 requests==2.34.2
 scipy==1.17.1
+sqlglot==30.35.0
 # Streamlit 1.58's gzip adapter requires Starlette's pre-1.0 response hooks.
 starlette==0.52.1
 streamlit==1.58.0

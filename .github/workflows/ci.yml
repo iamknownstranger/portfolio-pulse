@@ -28,10 +28,13 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Compile all sources
-        run: python -m py_compile 1_💼_Portfolio_Pulse.py streamlit_app.py common/*.py views/*.py
+        run: python -m py_compile 1_💼_Portfolio_Pulse.py streamlit_app.py mcp_server.py common/*.py views/*.py
 
-      - name: Run tests
-        run: pytest -v
+      - name: Run offline tests
+        run: pytest -q
+
+      - name: Verify MCP tool registration
+        run: python mcp_server.py --check
 
   # Mirrors how Streamlit Community Cloud builds the app (Debian trixie base,
   # apt packages from packages.txt, pip install from requirements.txt) so a
@@ -54,7 +57,7 @@ jobs:
           /tmp/venv/bin/pip install -r requirements.txt
 
       - name: Compile all sources
-        run: /tmp/venv/bin/python -m py_compile 1_💼_Portfolio_Pulse.py streamlit_app.py common/*.py views/*.py
+        run: /tmp/venv/bin/python -m py_compile 1_💼_Portfolio_Pulse.py streamlit_app.py mcp_server.py common/*.py views/*.py
 
       - name: Import entrypoint dependencies
         run: /tmp/venv/bin/python -c "import streamlit, pandas, numpy, plotly, duckdb, polars, yfinance, pypfopt, scipy, common.backtesting, common.price_history"
