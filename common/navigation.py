@@ -36,6 +36,9 @@ PAGE_SECTIONS = {
     "🧭 Thematic & Flows": [
         ("views/smart_money.py", "Smart Money Radar", ":material/radar:", "smart-money"),
     ],
+    "🧪 AI Research": [
+        ("views/ai_copilot.py", "AI Research Copilot", ":material/psychology:", "ai-copilot"),
+    ],
 }
 
 DEFAULT_PAGE = "views/portfolio_pulse.py"
@@ -71,7 +74,7 @@ def run():
                             item = pages[path]
                             st.page_link(item, label=item.title, icon=item.icon, width="stretch")
         st.divider()
-    if page.title in {entry[1] for entry in PAGE_SECTIONS["📈 Equities — Linear"]}:
+    if page.url_path == "ai-copilot" or page.title in {entry[1] for entry in PAGE_SECTIONS["📈 Equities — Linear"]}:
         # Render shared widgets in the entrypoint so their identity remains
         # stable across pages (page-owned widgets are cleaned up on navigation).
         from common.sidebar import render_sidebar

@@ -470,3 +470,58 @@ def get_manager_positions(cik):
     current, current_date = snapshots[0] if snapshots else (empty, None)
     prior, prior_date = snapshots[1] if len(snapshots) > 1 else (empty, None)
     return current, prior, current_date, prior_date
+
+
+def _get_sec_filing_document(url, max_bytes=10_000_000):
+    """Fetch a bounded filing document with a short connect/read timeout."""
+    try:
+        _throttle()
+        with _session().get(url, timeout=(3, 8), stream=True) as response:
+            if response.status_code != 200:
+                return None
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    return None
+            return bytes(body)
+    except requests.RequestException:
+        return None
+
+
+def fetch_sec_filing_sections(tickers, max_filings_per_ticker=3):
+    """Fetch a bounded set of recent annual, quarterly and current reports.
+
+    Extraction is delegated to sec_rag; this function uses the existing SEC
+    fair-access client and returns source documents with their provenance.
+    """
+    from common.sec_rag import extract_filing_sections
+
+    results = []
+    ticker_map = get_ticker_cik_map()
+    for ticker in list(dict.fromkeys(str(t).upper().strip() for t in tickers))[:20]:
+        entry = ticker_map.get(ticker)
+        if not entry:
+            continue
+        cik = entry["cik"]
+        filings = get_recent_filings(cik, ["10-K", "10-Q", "8-K"])
+        if filings.empty:
+            continue
+        # Keep the newest of each form, within a fixed request budget.
+        filings = filings.sort_values("filing_date", ascending=False).drop_duplicates("form")
+        for _, filing in filings.head(max(0, min(int(max_filings_per_ticker), 3))).iterrows():
+            document = str(filing["document"]).rsplit("/", 1)[-1]
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", document):
+                continue
+            accession = str(filing["accession"]).replace("-", "")
+            if not accession.isdigit():
+                continue
+            url = ARCHIVES_URL.format(cik=cik, accession=accession) + "/" + document
+            body = _get_sec_filing_document(url)
+            if not body:
+                continue
+            for section, text in extract_filing_sections(body, str(filing["form"])):
+                results.append({"ticker": ticker, "form_type": str(filing["form"]),
+                                "filing_date": str(filing["filing_date"]),
+                                "section": section, "filing_url": url, "text": text})
+    return results

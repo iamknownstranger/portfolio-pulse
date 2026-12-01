@@ -39,6 +39,7 @@ In **Rebalancing & Optimization**, **Backtest this target** copies a proposed al
 | Commodities | Futures performance, rolling volatility and return correlations |
 | Digital Assets | Crypto risk/return metrics with 365-day annualization, drawdowns, ETH/BTC strength and traditional-asset correlations |
 | Thematic & Flows | Smart Money Radar: thematic accumulation scores, lifecycle stages, rotation, stage changes and SEC filing confirmation |
+| AI Research | AI Research Copilot, governed market SQL, filing evidence, stress tests and backtest audits |
 
 The overview leads with total return, annual volatility, maximum drawdown and Sharpe. Tabs provide asset details, return correlations and exports. Portfolio analytics use a shared, UI-independent calculation engine; benchmark prices align before returns are calculated.
 
@@ -67,13 +68,75 @@ For SEC fair access, set a monitored contact address in the request User-Agent:
 export SEC_CONTACT_EMAIL="you@example.com"
 ```
 
+## AI Research Copilot
+
+Open **AI Research** in the sidebar. **Cached demo** replays five recorded workflows without an API key or a network request from the Copilot. The return, stress and backtest examples use synthetic prices. The SEC example links to the original filings.
+
+1. Compare portfolio risk with a constrained minimum-volatility allocation.
+2. Inspect a DuckDB binder error, the repaired SQL and its resulting chart.
+3. Read verbatim Apple and NVIDIA risk-factor excerpts with EDGAR citations.
+4. Preview the hypothetical **2022 Rate Spike + 25% Semis Shock** and compare before and after loss estimates.
+5. Examine execution costs, turnover and walk-forward Sharpe in a backtest audit.
+
+**Live BYOK** connects to OpenAI, Gemini, Groq, OpenRouter or a deployment-approved OpenAI-compatible endpoint. Select a model that supports Chat Completions function calling and JSON Schema output. The key is held in the current Streamlit session. Live research sends the question, relevant portfolio context and tool evidence to the selected provider. The trace shows provider-reported tokens, elapsed time, cache hits and a cost estimate when the provider and model have a known rate.
+
+For another compatible endpoint, set the **server-side** environment variable `PORTFOLIO_PULSE_COMPATIBLE_BASE_URL` to its trusted API base URL. For local Ollama, this can be `http://127.0.0.1:11434/v1`. The Streamlit app runs the tools in-process on Community Cloud through its existing entrypoint.
+
+Quantitative findings come from deterministic tool results. The Copilot shows input and output evidence, and records up to three explicit repairs for supported input and SQL errors. Review the structured diff and click **Apply proposed change** to update the current session’s weights, stress scenario or backtest settings. The **Risk Wall** also previews described scenarios, and **Backtest** can audit an active run or run a separate refitted allocation audit.
+
+## Governed DuckDB Text-to-SQL
+
+The Copilot and MCP use the same SELECT-only SQL engine. It validates each query with sqlglot, limits results to 500 rows, and runs against isolated semantic views with DuckDB external access disabled. The file-backed sources are opened read-only. See **Auditable SQL** for the final query and **Execution, repair & telemetry** for the original and repaired inputs. Suitable query results receive a Plotly chart.
+
+| View | Data |
+| --- | --- |
+| `v_price_history` | Symbol, date and close from the local market store or the active backtest’s adjusted session prices |
+| `v_sp500_membership` | Historical U.S. market-cap snapshots from the archive. The name is retained for schema compatibility. |
+| `v_trade_ledger` | Signal dates, executions and costs from the active session backtest |
+| `v_sec_form4_buys` | Available cached Form 4 open-market purchases |
+| `v_us_company_snapshot` | Shipped U.S. company snapshot with market cap and prices denominated in INR |
+
+The bundled market store has no price table. Run a backtest to make its prices and trade ledger available to Copilot SQL in the same session. Filing search retrieves the latest available annual risk factors, quarterly MD&A and current reports through EDGAR. Local hybrid retrieval combines BM25 with cosine ranking over cached hash embeddings. Python callers can supply an embedding backend to the registry.
+
+## Run MCP with Claude Desktop or Cursor
+
+Install the project dependencies in a virtual environment. Add this entry to Claude Desktop’s `claude_desktop_config.json` or Cursor’s `.cursor/mcp.json`, using absolute paths to the checkout and its Python executable. [Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/v1/get-started/real-host/) · [Cursor MCP configuration](https://cursor.com/docs/mcp)
+
+```json
+{
+  "mcpServers": {
+    "portfolio-pulse": {
+      "command": "/absolute/path/to/portfolio-pulse/.venv/bin/python",
+      "args": ["/absolute/path/to/portfolio-pulse/mcp_server.py"]
+    }
+  }
+}
+```
+
+The default stdio transport exposes all eight tools plus `portfolio://schema/views` and `portfolio://meta/engine-version`. The MCP host can generate a SELECT statement from the schema without configuring an LLM key on the MCP server. A local standalone instance can serve Streamable HTTP at `http://127.0.0.1:8000/mcp`.
+
+```sh
+python mcp_server.py --check
+python mcp_server.py --http --host 127.0.0.1 --port 8000
+```
+
+## Run offline AI evals
+
+```sh
+pip install -r requirements-dev.txt
+pytest -q tests/test_ai_evals.py
+```
+
+The evals use scripted provider responses, archived or synthetic data, and local DuckDB. They check tool routing, SQL policy and bounded repairs, numeric faithfulness, SEC citations and demo integrity. CI runs them as part of the full offline suite.
+
 ## Development and tests
 
 ```sh
 pip install -r requirements-dev.txt
 pytest -q
-python -m py_compile streamlit_app.py common/*.py views/*.py
+python -m py_compile streamlit_app.py mcp_server.py common/*.py views/*.py
 python scripts/check_streamlit_startup.py
+python mcp_server.py --check
 ```
 
 Tests include portfolio math, optimizer constraints, provider adapters, archived membership, options, thematic scoring and SEC parsers. Streamlit integration tests exercise routing, persistent filters, allocations and provider failure states using deterministic data. CI also starts a real server and verifies its health, HTML, JavaScript and favicon responses with gzip enabled.

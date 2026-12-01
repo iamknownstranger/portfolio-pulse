@@ -226,6 +226,47 @@ with saved:
                             "backtest_equity.csv", "text/csv", on_click="ignore")
     cols[2].download_button("Download run prices", active["prices"].to_csv(index_label="Date").encode(), "backtest_prices.csv", "text/csv", on_click="ignore")
 
+with st.expander("AI Backtest & Walk-Forward Audit"):
+    from common.stress import audit_backtest_result
+
+    st.caption("Audit the active run’s costs and compare its fixed strategy across the initial and later windows.")
+    if st.button("Audit active backtest"):
+        try:
+            st.session_state["_bt_audit"] = {"run_id": manifest["run_id"],
+                "output": audit_backtest_result(result, prices=prices, risk_free_rate=rf)}
+        except ValueError as exc:
+            st.error(str(exc))
+    st.markdown("**Refitted walk-forward allocation**")
+    st.caption("Fits minimum-volatility weights on 126 observations and tests each subsequent 63-observation window. The separate allocation strategy uses the active run’s capital, costs and cash yield.")
+    if len(prices) < 129:
+        st.info("At least 129 common price observations are needed for this walk-forward setup.")
+    if st.button("Run walk-forward audit", disabled=len(prices) < 129):
+        from common.backtesting import walk_forward_allocation
+        try:
+            with st.spinner("Refitting allocations across forward windows…"):
+                wf = walk_forward_allocation(prices, risk_free_rate=rf, config=result.config)
+                wf_audit = audit_backtest_result(wf.result, prices=prices, walk_forward=wf, risk_free_rate=rf)
+            st.session_state["_bt_wf_audit"] = {"run_id": manifest["run_id"], "output": wf_audit,
+                                                "folds": wf.folds.copy()}
+        except (ValueError, RuntimeError) as exc:
+            st.error(f"Walk-forward audit could not be completed: {exc}")
+    wf_saved = st.session_state.get("_bt_wf_audit")
+    if wf_saved and wf_saved["run_id"] == manifest["run_id"]:
+        st.write("Refitted walk-forward diagnostics", wf_saved["output"]["walk_forward"])
+        st.dataframe(wf_saved["folds"], hide_index=True, width="stretch")
+        with st.expander("Walk-forward audit details"):
+            st.json(wf_saved["output"])
+    audit = st.session_state.get("_bt_audit")
+    if audit and audit["run_id"] == manifest["run_id"]:
+        output = audit["output"]
+        cols = st.columns(3)
+        cols[0].metric("Commission", format_value(output["total_commission"], dollars=True))
+        cols[1].metric("Slippage", format_value(output["total_slippage"], dollars=True))
+        cols[2].metric("Turnover ratio", format_value(output["turnover_ratio"]))
+        st.write("Chronological diagnostic", output["walk_forward"])
+        with st.expander("Audit details"):
+            st.json(output)
+
 with st.expander("Assumptions & limits"):
     st.write("All runs start in cash. A decision at close t trades at the next available common close t+1, after "
              "existing holdings earn that interval's return. Weekly, monthly and quarterly decisions use the first observed "
