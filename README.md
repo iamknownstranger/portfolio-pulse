@@ -15,6 +15,28 @@ streamlit run streamlit_app.py
 
 `1_💼_Portfolio_Pulse.py` is an equivalent entrypoint for existing Streamlit Community Cloud deployments. The `.devcontainer/` setup is also available for VS Code and Codespaces.
 
+## Replayable risk demo
+
+From the repository root, run a full synthetic trading day with Python 3.11 or later. The demo uses the standard library and runs offline.
+
+```sh
+python3 -m scripts.replay_risk
+```
+
+The demo streams 1,562 unique prices and fills over a 09:30–16:00 ET session for four long/short USD positions. After the close it resends a trade with the original event ID and delivers the 15:57 energy quote. The duplicate leaves all snapshots unchanged. The late quote triggers replay from the 15:56 checkpoint, restating 15:57 through 16:00. At matching event minutes, event IDs break ties lexicographically. Marks carry forward until superseded, and conflicting payloads with a reused ID are rejected.
+
+Intraday P&L is marked holdings plus signed fill cash flows, less the opening value. Each stress result is incremental P&L versus the current unshocked book after applying a percentage shock to each instrument's mark.
+
+The independent batch calculation reads the complete source ledger. It values opening shares and each fill directly at the cutoff marks, then reprices the ending shares under each scenario. The command prints the closing reconciliation, the maximum absolute error across all 391 minute snapshots, and the late-event restatement. It exits nonzero if the values or the expected duplicate and late-event behavior diverge.
+
+| Closing metric (USD) | Replayed close | Batch close | Maximum minute error |
+| --- | ---: | ---: | ---: |
+| Intraday P&L | 466.300000 | 466.300000 | 0.000000 |
+| Broad sell-off | -3,524.160000 | -3,524.160000 | 0.000000 |
+| Sector rotation | -3,814.304000 | -3,814.304000 | 0.000000 |
+
+One local run measured **2.62 µs p95** per applied event and **8.29 µs** for the late update that revised four minutes. The command reports fresh nearest-rank p95 timings for all applied events, including the late quote. Timings cover in-memory ingestion and snapshot updates on the machine running the demo. The model uses whole shares and fixed-point USD, with no fees, financing or external cash flows.
+
 ## Portfolio workflow
 
 1. Start with the deterministic AAPL, MSFT, GOOGL, AMZN and NVDA model. Open **Portfolio settings** in the sidebar to paste up to 30 tickers or adjust the model's date range and benchmark.
