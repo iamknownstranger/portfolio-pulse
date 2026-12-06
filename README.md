@@ -15,6 +15,87 @@ streamlit run streamlit_app.py
 
 `1_💼_Portfolio_Pulse.py` is an equivalent entrypoint for existing Streamlit Community Cloud deployments. The `.devcontainer/` setup is also available for VS Code and Codespaces.
 
+## High-throughput Rust risk stream
+
+Run the load test from the repository root with Rust 1.87 or later. It uses the standard library and defaults to 20 million synthetic events.
+
+```sh
+cargo run --release --locked --manifest-path streaming/Cargo.toml
+```
+
+```mermaid
+flowchart LR
+    source["Synthetic quotes and fills"] --> route["Route by instrument"]
+    route --> queues["Bounded batch queues"]
+    queues --> workers["Partition workers"]
+    workers --> journal["Append-only partition logs"]
+    workers -->|After append| risk["Incremental P&L and stress"]
+    risk --> merge["Portfolio snapshot collector"]
+    merge --> live["Live terminal and SSE"]
+    journal --> replay["Fresh journal replay"]
+    replay --> check["Closing reconciliation"]
+    merge --> check
+    source --> reference["Independent closing valuation"]
+    reference --> check
+```
+
+One worker owns each partition's instruments. The source waits when its bounded queues fill. Workers append batches before applying them, then update P&L and two stress scenarios from changes in cash and marked notional. The collector combines the latest published state from each partition. A partition-local ID bitmap suppresses the duplicate trade, an old quote is retained in the journal without replacing a newer mark, and a delayed closing quote still updates its instrument. Separate [minute replay](#replayable-risk-demo) shows how a late quote restates historical snapshots.
+
+### Throughput and latency
+
+Local release-mode runs processed 100 million source events across 4,096 instruments on an Apple M5 Max. The same workload produced an exact close with both partition counts.
+
+| Partitions | Journaled events/s | Ingest duration | p95 first record to portfolio publication |
+| ---: | ---: | ---: | ---: |
+| 1 | 30.3 million | 3.298 s | 0.215 ms |
+| 8 | 98.7 million | 1.013 s | 0.488 ms |
+
+Both runs reported **$0.000000 absolute error** for closing P&L, broad sell-off and sector rotation after comparing the live close, fresh journal replay and independent batch valuation. Add `-- --events 100000000` to reproduce the load and `--partitions 1` to select the single-worker run.
+
+Throughput includes synthetic generation, bounded queueing, local journal writes, risk updates, publication and final file sync. Journals use 20 bytes per record, about 2 GB for the 100-million-event run. Latency samples measure the first record in each batch through publication in the in-process collector. The live feeds sample that state every 250 ms. These are short single-machine runs with OS-buffered writes, final sync, and loopback-only streaming. Files are checked for completeness and corruption during replay.
+
+### Watch live risk and recover a run
+
+Use the paced mode to keep a live feed running for about 20 seconds. Once it prints the SSE URL, connect a second terminal to observe snapshots while ingestion is still in flight.
+
+```sh
+cargo run --release --locked --manifest-path streaming/Cargo.toml -- --events 2000000 --rate 100000 --live-port 8080
+```
+
+```sh
+curl --no-buffer http://127.0.0.1:8080/events
+```
+
+The feed reports record counts, duplicate and stale-quote counts, P&L in cents, and stress P&L in microdollars. Snapshots combine the latest batch from each partition as it arrives. The closing reconciliation runs after the journal is sealed. A disagreement or an invalid journal causes a nonzero exit.
+
+Add `--log-dir ./risk-journal` to retain a run in a new directory. The default creates and removes a temporary journal.
+
+```sh
+cargo run --release --locked --manifest-path streaming/Cargo.toml -- replay ./risk-journal
+```
+
+## Replayable risk demo
+
+From the repository root, run a full synthetic trading day with Python 3.11 or later. The demo uses the standard library and runs offline.
+
+```sh
+python3 -m scripts.replay_risk
+```
+
+The demo streams 1,562 unique prices and fills over a 09:30–16:00 ET session for four long/short USD positions. After the close it resends a trade with the original event ID and delivers the 15:57 energy quote. The duplicate leaves all snapshots unchanged. The late quote triggers replay from the 15:56 checkpoint, restating 15:57 through 16:00. At matching event minutes, event IDs break ties lexicographically. Marks carry forward until superseded, and conflicting payloads with a reused ID are rejected.
+
+Intraday P&L is marked holdings plus signed fill cash flows, less the opening value. Each stress result is incremental P&L versus the current unshocked book after applying a percentage shock to each instrument's mark.
+
+The independent batch calculation reads the complete source ledger. It values opening shares and each fill directly at the cutoff marks, then reprices the ending shares under each scenario. The command prints the closing reconciliation, the maximum absolute error across all 391 minute snapshots, and the late-event restatement. It exits nonzero if the values or the expected duplicate and late-event behavior diverge.
+
+| Closing metric (USD) | Replayed close | Batch close | Maximum minute error |
+| --- | ---: | ---: | ---: |
+| Intraday P&L | 466.300000 | 466.300000 | 0.000000 |
+| Broad sell-off | -3,524.160000 | -3,524.160000 | 0.000000 |
+| Sector rotation | -3,814.304000 | -3,814.304000 | 0.000000 |
+
+One local run measured **2.62 µs p95** per applied event and **8.29 µs** for the late update that revised four minutes. The command reports fresh nearest-rank p95 timings for all applied events, including the late quote. Timings cover in-memory ingestion and snapshot updates on the machine running the demo. The model uses whole shares and fixed-point USD, with no fees, financing or external cash flows.
+
 ## Portfolio workflow
 
 1. Start with the deterministic AAPL, MSFT, GOOGL, AMZN and NVDA model. Open **Portfolio settings** in the sidebar to paste up to 30 tickers or adjust the model's date range and benchmark.
