@@ -36,6 +36,30 @@ jobs:
       - name: Verify MCP tool registration
         run: python mcp_server.py --check
 
+  risk-stream:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: streaming
+    env:
+      RUSTUP_TOOLCHAIN: "1.87.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+
+      - name: Check formatting and lints
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test streaming, publication, and journal recovery
+        run: cargo test --locked
+
+      - name: Run release-mode reconciliation demo
+        run: cargo run --release --locked -- --events 1000000
+
   # Mirrors how Streamlit Community Cloud builds the app (Debian trixie base,
   # apt packages from packages.txt, pip install from requirements.txt) so a
   # broken apt pin or requirement fails the PR instead of the deploy.
