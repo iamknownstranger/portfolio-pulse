@@ -74,10 +74,14 @@ def growth_chart(series, title="Growth of $10,000", initial_value=10000):
                                  fill="tozeroy" if i == 0 else None, fillcolor="rgba(53,214,180,0.055)",
                                  hovertemplate="%{y:$,.0f}<extra>%{fullData.name}</extra>"))
     padding = max((high - low) * .12, high * .02)
-    fig.update_layout(title=title, height=410, xaxis_title=None, yaxis_title=None,
+    # Keep the heading outside the Plotly canvas so a wrapping legend cannot
+    # collide with it as the chart gets narrower or series names get longer.
+    fig.update_layout(height=380, xaxis_title=None, yaxis_title=None,
                       yaxis={"tickprefix": "$", "range": [max(0, low - padding), high + padding]},
-                      hovermode="x unified", legend={"orientation": "h", "y": 1.12, "x": 0},
-                      margin={"l": 15, "r": 20, "t": 90, "b": 25})
+                      hovermode="x unified", legend={"orientation": "h", "y": 1.02, "x": 0,
+                                                        "yanchor": "bottom"},
+                      margin={"l": 15, "r": 20, "t": 45, "b": 25})
+    st.markdown(f"**{title}**")
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
 
 

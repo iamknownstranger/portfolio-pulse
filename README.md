@@ -110,6 +110,13 @@ The portfolio analytics are a hypothetical fully invested model rebalanced to fi
 
 In **Rebalancing & Optimization**, **Backtest this target** copies a proposed allocation for a cost-aware retrospective test; those fitted weights remain in-sample. **Forward validation** instead re-estimates the allocation on trailing prices for each fold and evaluates it on later observations, alongside equal weight on the same execution schedule. Performance Analytics adds single-asset signal history, distribution, forward-return scatter and deciles. Risk Wall adds dated drawdown and recovery episodes.
 
+## Commodity and freight derivatives
+
+- **Backtest** has a **Dry Bulk & Commodities (30 to 60d)** preset that applies a 45-session long/short trend rule to BDRY, copper, corn, wheat, soybeans and Brent. Signals execute at the next common close. The impact and participation controls use the prior 20 common sessions of dollar volume. The gross target is capped at 1×. Price gaps or partial reductions can leave actual exposure above that level. Use **Validation** to set the in-sample cutoff and run the out-of-sample Sharpe heatmap. Open **Trade ledger** to inspect partial fills. The backtest represents futures exposure with synthetic fractional positions on daily ticker closes.
+- **Commodities** adds a **Dry Bulk & Agri Freight** group and **Freight & Futures Curve** analytics. Illustrative C5TC and P5TC curves show calendar spreads, annualized roll yield and curve regimes. The GOGL series is historical. The monthly FFA simulator shows how each published fixing enters the arithmetic-average settlement and how a spot shock's effect declines as fewer fixings remain. [Baltic Exchange settlement methodology](https://www.balticexchange.com/en/FFAS/How-to-trade-an-FFA/Part-four-Settlement.html)
+- **Risk Wall → Clearing & margin recon** compares signed lots, settlement marks, variation margin and fees by contract, tenor and exchange. Switch between clean and broken sample books, upload normalized USD statements, or inspect the event-time replay of the sample close. The upload panel lists the required columns and the opening-lot and trade-cost fields for intraday fills. The CSV includes contract breaks and portfolio cash totals.
+- **Option Chain → Futures & Commodity Options (Black-76)** prices European futures options and plots the model premium and expiry payoff. Adjust the futures price, strike, time, rate and implied volatility to inspect the discounted Greeks. [CME options model conventions](https://www.cmegroup.com/market-data/quikstrike/faq-quikvol-option-volatility-data.html)
+
 ## Dashboards
 
 | Group | Tools |
@@ -226,6 +233,6 @@ Keep the Starlette compatibility pin in `requirements.txt`: Streamlit 1.58's gzi
 
 See [the product and architecture review](docs/PRODUCT_REVIEW.md) for the codebase map, corrected behaviors, model contract and prioritized next improvements.
 
-See [Backtest research and methodology](docs/BACKTEST_RESEARCH.md) for the Backtest.ai analysis, feature placement, execution timing, validation contracts, exported-run provenance and remaining data limitations. Backtesting uses daily adjusted stock/ETF closes; current options-chain snapshots do not provide historical options fills. Signal diagnostics and selected-universe simulations do not remove survivorship or research-selection bias.
+See [Backtest research and methodology](docs/BACKTEST_RESEARCH.md) for the Backtest.ai analysis, feature placement, execution timing, validation contracts, exported-run provenance and remaining data limitations. Backtesting uses daily closes for stock, ETF and commodity price series. Options-chain snapshots do not provide historical options fills. Signal diagnostics and selected-universe simulations do not remove survivorship or research-selection bias.
 
 The [EGM review and test record](docs/reviews/backtest-egm/REVIEW_REPORT.md) traces fresh-context findings to regression tests and repairs, with final browser/export and startup evidence.

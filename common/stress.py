@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from common.ai_schemas import StressScenarioSpec
-from common.backtesting import validation_windows
+from common.backtesting import LONG_SHORT, validation_windows
 from common.portfolio import TRADING_DAYS, analyze_portfolio, performance_stats
 
 
@@ -99,7 +99,8 @@ def audit_backtest_result(result, *, prices=None, walk_forward=None, risk_free_r
 
     Turnover is total absolute traded notional divided by mean daily pre-trade
     equity (post-trade equity plus that day's trading costs). Open positions are
-    marked only when ending prices are supplied; cash interest is separate.
+    marked only when ending prices are supplied. Short entries have negative
+    basis plus entry fees; cash interest is separate.
     """
     if not np.isfinite(risk_free_rate) or risk_free_rate <= -1:
         raise ValueError("risk_free_rate must be finite and greater than -1")
@@ -110,32 +111,39 @@ def audit_backtest_result(result, *, prices=None, walk_forward=None, risk_free_r
     denominator = float((result.equity + result.costs.sum(axis=1).reindex(result.equity.index, fill_value=0)).mean())
     lots = defaultdict(deque)
     closing = []
+    allows_short = result.config.strategy == LONG_SHORT
     for _, row in ledger.iterrows():
         asset = row["Asset"]
         quantity = abs(float(row["Units"]))
-        fee = float(row["Commission"] + row["Slippage"])
-        if row["Side"] == "Buy":
-            if quantity:
-                lots[asset].append([quantity, (float(row["Notional"]) + fee) / quantity])
-        elif row["Side"] == "Sell" and quantity:
-            remaining, basis = quantity, 0.0
-            while remaining > 1e-10 and lots[asset]:
-                lot = lots[asset][0]
-                take = min(lot[0], remaining)
-                basis += take * lot[1]
-                lot[0] -= take
-                remaining -= take
-                if lot[0] <= 1e-10:
-                    lots[asset].popleft()
+        if not quantity or row["Side"] not in ("Buy", "Sell"):
+            continue
+        side = 1 if row["Side"] == "Buy" else -1
+        price_per_unit = float(row["Notional"]) / quantity
+        fee_per_unit = float(row["Commission"] + row["Slippage"]) / quantity
+        entries = lots[asset]
+        remaining, realized = quantity, 0.0
+        while remaining > 0 and entries and entries[0][0] * side < 0:
+            units, basis_per_unit = entries[0]
+            take = min(abs(units), remaining)
+            realized += take * (-side * price_per_unit - basis_per_unit - fee_per_unit)
+            remaining -= take
+            if take == abs(units):
+                entries.popleft()
+            else:
+                entries[0][0] += side * take
+        if remaining < quantity:
+            closing.append(realized)
+        if side < 0 and not allows_short:
             if remaining > 1e-8:
                 raise ValueError("Sell ledger exceeds known FIFO holdings")
-            closing.append(float(row["Notional"]) - fee - basis)
+        elif remaining:
+            entries.append([side * remaining, side * price_per_unit + fee_per_unit])
     open_positions = {}
     for asset, entries in lots.items():
         units = sum(lot[0] for lot in entries)
-        if units <= 1e-10:
+        if abs(units) <= 1e-10:
             continue
-        basis = sum(lot[0] * lot[1] for lot in entries)
+        basis = sum(abs(lot[0]) * lot[1] for lot in entries)
         mark = None
         if prices is not None and asset in prices:
             available = prices.loc[:result.equity.index[-1], asset].dropna()

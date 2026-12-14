@@ -58,13 +58,13 @@ def render_sidebar():
             if effective_start >= end:
                 raise ValueError("Choose an end date after the start date. Short periods may need a longer window.")
         except ValueError as exc:
-            st.sidebar.error(str(exc))
-            st.stop()
-        if set(symbols) != set(settings["symbols"]):
-            st.session_state.pop("portfolio_weights", None)
-        settings = {"symbols": symbols, "start": start, "end": end, "period": period,
-                    "benchmark": benchmark, "risk_free_rate": risk_free / 100}
-        st.session_state["portfolio_settings"] = settings
+            st.sidebar.error(f"{exc} The previous selection is still applied.")
+        else:
+            if set(symbols) != set(settings["symbols"]):
+                st.session_state.pop("portfolio_weights", None)
+            settings = {"symbols": symbols, "start": start, "end": end, "period": period,
+                        "benchmark": benchmark, "risk_free_rate": risk_free / 100}
+            st.session_state["portfolio_settings"] = settings
     if st.sidebar.button("Refresh prices", icon=":material/refresh:", width="stretch",
                          help="Clear cached market prices and reload the applied selection."):
         from common.data import get_benchmark_data, get_ohlcv_data, get_price_data, get_top100us_index
@@ -72,7 +72,10 @@ def render_sidebar():
         for fetcher in (get_price_data, get_benchmark_data, get_top100us_index, get_ohlcv_data):
             fetcher.clear()
     effective_start = resolve_start_date(settings["period"], settings["start"], settings["end"])
-    st.sidebar.caption(f"{len(settings['symbols'])} assets · {effective_start:%d %b %Y} – {settings['end']:%d %b %Y}")
+    st.sidebar.caption("Applied portfolio")
+    st.sidebar.caption(", ".join(settings["symbols"]))
+    st.sidebar.caption(f"{settings['period']} · {effective_start:%d %b %Y} – {settings['end']:%d %b %Y}")
+    st.sidebar.caption(f"Benchmark: {settings['benchmark']} · Risk-free: {settings['risk_free_rate']:.2%}")
     custom = st.session_state.get("portfolio_weights")
     st.sidebar.caption("Allocation: custom model" if custom else "Allocation: equal weight")
     st.sidebar.page_link("views/holdings_exposure.py", label="Edit allocations", icon=":material/tune:")
