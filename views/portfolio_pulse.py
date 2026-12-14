@@ -38,7 +38,7 @@ with performance:
     cols[1].metric("Annualized growth (CAGR)", format_value(stats["cagr"], True),
                    help="Geometric annualization of the observed period, not a forecast. Short windows can magnify this value.")
     cols[2].metric("Worst observed day", format_value(stats["worst_day"], True))
-    st.subheader("Your next move")
+    st.header("Your next move")
     with st.container(border=True):
         st.page_link("views/backtest.py", label="Put your allocation to the test", icon=":material/science:")
         st.caption("Compare buy & hold, periodic rebalancing, trend and momentum after trading costs. Inspect the execution ledger and later-window stability.")
@@ -63,7 +63,7 @@ with assets:
     st.dataframe(table.style.format("{:.2%}"), width="stretch")
     st.caption("Contributions include daily rebalancing and add to the portfolio's total return.")
 with relationships:
-    st.subheader("Do your assets move together?")
+    st.header("Do your assets move together?")
     st.caption("Correlation uses returns. Values near +1 indicate similar moves; lower values can offer diversification.")
     fig = px.imshow(portfolio.asset_returns.corr(), zmin=-1, zmax=1, color_continuous_scale="RdBu_r",
                     text_auto=".2f", aspect="auto")
@@ -71,7 +71,7 @@ with relationships:
     effective = 1 / portfolio.weights.pow(2).sum()
     st.metric("Effective number of positions", f"{effective:.1f}", help="1 / sum of squared model weights; measures allocation concentration, not correlations.")
 with data:
-    st.subheader("Adjusted closing prices")
+    st.header("Adjusted closing prices")
     st.dataframe(portfolio.prices, width="stretch")
     export_cols = st.columns(3)
     for col, label, frame, filename in [

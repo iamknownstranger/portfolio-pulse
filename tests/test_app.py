@@ -48,7 +48,7 @@ def test_equity_routes_render_without_exceptions(market, route, title):
     assert len(app.metric) >= 3
 
 
-def test_applied_filters_persist_across_pages_and_invalid_input_never_fetches(market, monkeypatch):
+def test_applied_filters_persist_across_pages_and_invalid_input_keeps_results(market, monkeypatch):
     app = AppTest.from_file('streamlit_app.py', default_timeout=20).run()
     app.text_area(key='_pf_symbols').input('msft, aapl, msft')
     app.selectbox(key='_pf_benchmark').select('NASDAQ')
@@ -60,11 +60,15 @@ def test_applied_filters_persist_across_pages_and_invalid_input_never_fetches(ma
     assert app.selectbox(key='_pf_benchmark').value == 'NASDAQ'
     assert app.number_input(key='_pf_rf').value == 4.0
     assert app.session_state['portfolio_settings']['risk_free_rate'] == .04
-    monkeypatch.setattr(data, 'get_price_data', lambda *a, **k: pytest.fail('invalid selection fetched data'))
+    fetched = []
+    monkeypatch.setattr(data, 'get_price_data', lambda symbols, *a, **k: fetched.append(symbols) or market.reindex(columns=symbols))
+    previous_metrics = [(metric.label, metric.value) for metric in app.metric]
     app.text_area(key='_pf_symbols').input('')
     app.button(key='FormSubmitter:portfolio_form-Update analysis').click().run()
     assert app.error and not app.exception
     assert app.session_state['portfolio_settings']['symbols'] == ['MSFT', 'AAPL']
+    assert fetched and all(symbols == ['MSFT', 'AAPL'] for symbols in fetched)
+    assert [(metric.label, metric.value) for metric in app.metric] == previous_metrics
 
 
 def test_custom_allocations_drive_the_same_metrics_on_each_dashboard(market):
