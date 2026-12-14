@@ -4,8 +4,10 @@ import pytest
 
 from common.options import (
     build_final_df,
+    calculate_black76_price_and_greeks,
     calculate_greeks,
     calculate_max_pain,
+    implied_volatility_black76,
     process_nse_data,
 )
 
@@ -138,3 +140,76 @@ class TestBuildFinalDf:
         # Strike 110 has no put — filled with 0, not NaN
         assert df.loc[110, "PE_LTP"] == 0
         assert not df.isna().any().any()
+
+
+@pytest.mark.parametrize(("F", "K", "r"), [(96, 103, 0.04), (120, 96, -0.02), (110, 110, 0.0)])
+def test_black76_put_call_parity(F, K, r):
+    T, iv = 0.7, 0.32
+    call = calculate_black76_price_and_greeks(F, K, T, r, iv)
+    put = calculate_black76_price_and_greeks(F, K, T, r, iv, "put")
+    assert call["Price"] - put["Price"] == pytest.approx(np.exp(-r * T) * (F - K), abs=1e-12)
+
+
+@pytest.mark.parametrize("option_type", ["call", "put"])
+def test_black76_greeks_against_finite_differences(option_type):
+    F, K, T, r, iv = 104.0, 100.0, 0.4, 0.05, 0.28
+    values = calculate_black76_price_and_greeks(F, K, T, r, iv, option_type)
+
+    def price(forward=F, expiry=T, volatility=iv):
+        return calculate_black76_price_and_greeks(forward, K, expiry, r, volatility, option_type)["Price"]
+
+    price_step, parameter_step = 0.01, 1e-5
+    up, down = price(forward=F + price_step), price(forward=F - price_step)
+    assert values["Delta"] == pytest.approx((up - down) / (2 * price_step), rel=1e-6)
+    assert values["Gamma"] == pytest.approx((up - 2 * values["Price"] + down) / price_step ** 2, rel=1e-5)
+    early, late = price(expiry=T + parameter_step), price(expiry=T - parameter_step)
+    assert values["Theta"] == pytest.approx((late - early) / (2 * parameter_step), rel=1e-6)
+    high, low = price(volatility=iv + parameter_step), price(volatility=iv - parameter_step)
+    assert values["Vega"] == pytest.approx((high - low) / (2 * parameter_step), rel=1e-6)
+
+
+@pytest.mark.parametrize(("F", "K", "T", "iv"), [
+    (94, 100, 0.75, 0.22),
+    (107, 100, 0.1, 0.4),
+    (100, 100, 1e-4, 1e-8),
+    (99, 100, 0.25, 6.5),
+])
+@pytest.mark.parametrize("option_type", ["call", "put"])
+def test_black76_iv_round_trip(F, K, T, iv, option_type):
+    r = 0.03
+    price = calculate_black76_price_and_greeks(F, K, T, r, iv, option_type)["Price"]
+    recovered = implied_volatility_black76(price, F, K, T, r, option_type)
+    assert recovered == pytest.approx(iv, rel=1e-6)
+    assert calculate_black76_price_and_greeks(F, K, T, r, recovered, option_type)["Price"] == pytest.approx(price)
+
+
+@pytest.mark.parametrize(("F", "K", "T", "iv", "option_type", "intrinsic"), [
+    (110, 100, 0, 0.3, "call", 10),
+    (95, 100, -0.2, 0.3, "put", 5),
+    (115, 100, 0.5, 0, "call", 15),
+    (115, 100, 0.5, -0.1, "call", 15),
+    (0, 100, 0.5, 0.3, "put", 100),
+    (115, 0, 0.5, 0.3, "call", 115),
+    (-10, 100, 0.5, 0.3, "put", 110),
+])
+def test_black76_deterministic_boundaries(F, K, T, iv, option_type, intrinsic):
+    r = 0.1
+    value = calculate_black76_price_and_greeks(F, K, T, r, iv, option_type)
+    assert value["Price"] == pytest.approx(intrinsic * np.exp(-r * max(0, T)))
+    assert all(np.isfinite(list(value.values())))
+    assert value["Gamma"] == value["Vega"] == 0
+
+
+def test_black76_iv_bounds_and_zero_vol():
+    F, K, T, r = 105.0, 100.0, 0.5, 0.03
+    intrinsic = calculate_black76_price_and_greeks(F, K, T, r, 0)["Price"]
+    assert implied_volatility_black76(intrinsic, F, K, T, r) == 0
+    assert implied_volatility_black76(intrinsic - 0.01, F, K, T, r) is None
+    assert implied_volatility_black76(F, F, K, T, r) is None
+    assert implied_volatility_black76(intrinsic, F, K, 0, r) is None
+
+
+def test_black76_reports_unrepresentable_discount_factor():
+    with pytest.raises(ValueError, match="discount factor"):
+        calculate_black76_price_and_greeks(100, 100, 10, -100, 0.2)
+    assert implied_volatility_black76(5, 100, 100, 10, -100) is None

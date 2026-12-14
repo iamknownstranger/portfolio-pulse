@@ -1,25 +1,29 @@
-"""Deterministic daily equity research. No network, UI, fitting or order execution.
+"""Deterministic daily equity and derivatives-proxy research. No network, UI, fitting or order execution.
 
 Signals observed at close t become target weights at close t+1. Holdings drift
 between rebalances; cash earns a calendar-time effective rate. Costs apply to
 both sides of asset turnover and are funded before target holdings are sized.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import brentq, minimize_scalar
 
 from common.portfolio import normalized_weights, performance_stats
 from common.price_history import clean_prices, normalize_observation_dates
 
 ENGINE_VERSION = "1.1"
-STRATEGIES = ("Buy & hold", "Periodic rebalance", "Trend filter", "Momentum rotation")
+LONG_SHORT = "Long/Short Trend"
+STRATEGIES = ("Buy & hold", "Periodic rebalance", "Trend filter", "Momentum rotation", LONG_SHORT)
 FREQUENCIES = ("Daily", "Weekly", "Monthly", "Quarterly")
 LEDGER_COLUMNS = ["Signal date", "Execution date", "Asset", "Side", "Units", "Reference price",
                   "Notional", "Commission", "Slippage", "Reason"]
+ORDER_COLUMNS = ["Signal date", "Execution date", "Asset", "Requested notional", "Filled notional",
+                 "Unfilled notional", "Prior 20-day ADV", "Effective slippage (bps)", "Fill status"]
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,12 @@ class BacktestConfig:
     commission_bps: float = 1.0
     slippage_bps: float = 5.0
     cash_rate: float = 0.0
+    impact_bps_per_sqrt_adv: float = 0.0
+    max_adv_participation: float = 1.0
+
+    @property
+    def uses_liquidity(self):
+        return self.impact_bps_per_sqrt_adv > 0 or self.max_adv_participation < 1
 
     def validate(self):
         if self.strategy not in STRATEGIES or self.frequency not in FREQUENCIES:
@@ -47,6 +57,10 @@ class BacktestConfig:
                 raise ValueError("Each trading cost must be between 0 and 1,000 basis points.")
         if not np.isfinite(self.cash_rate) or not 0 <= self.cash_rate <= 1:
             raise ValueError("The annual cash rate must be between 0% and 100%.")
+        if not np.isfinite(self.impact_bps_per_sqrt_adv) or self.impact_bps_per_sqrt_adv < 0:
+            raise ValueError("The market impact coefficient must be finite and non-negative.")
+        if not np.isfinite(self.max_adv_participation) or not 0 <= self.max_adv_participation <= 1:
+            raise ValueError("ADV participation must be between 0% and 100%.")
 
 
 @dataclass
@@ -60,12 +74,15 @@ class BacktestResult:
     signals: pd.DataFrame
     targets: pd.DataFrame
     excluded_rows: int
+    orders: pd.DataFrame | None = None
 
     def stats(self, risk_free_rate=0.0):
         stats = performance_stats(self.returns, risk_free_rate, start=self.equity.index[0])
+        exposure = (self.allocations.drop(columns="Cash").abs().sum(axis=1).mean()
+                    if self.config.strategy == LONG_SHORT else 1 - self.allocations["Cash"].mean())
         stats.update(final_value=float(self.equity.iloc[-1]),
                      total_cost=float(self.costs.sum().sum()), executions=len(self.ledger),
-                     average_exposure=float(1 - self.allocations["Cash"].mean()))
+                     average_exposure=float(exposure))
         return stats
 
 
@@ -102,6 +119,9 @@ def strategy_targets(prices, weights, config):
         # Full lookback observations are required. Missing warm-up signals stay cash.
         signals = prices.div(prices.rolling(config.lookback).mean()) - 1
         targets = signals.gt(0).mul(weights, axis=1).astype(float)
+    elif config.strategy == LONG_SHORT:
+        signals = prices.pct_change(config.lookback, fill_method=None)
+        targets = np.sign(signals).fillna(0.0).mul(weights, axis=1)
     else:
         signals = prices.pct_change(config.lookback, fill_method=None)
         eligible = signals.gt(0) & signals.rank(axis=1, ascending=False, method="first").le(config.top_n)
@@ -130,12 +150,89 @@ def _funded_rebalance(marked, equity, target, cost_rate):
     return target * ((low + high) / 2)
 
 
-def simulate_targets(prices, targets, config, signals=None):
+def _historical_adv(prices, volumes):
+    """Previous 20 closes' traded value, with no execution-day inputs."""
+    if not volumes.columns.is_unique:
+        raise ValueError("Volume columns must have unique asset names.")
+    volumes = normalize_observation_dates(volumes).reindex_like(prices)
+    volumes = volumes.apply(pd.to_numeric, errors="coerce")
+    daily_value = prices * volumes.where(np.isfinite(volumes) & volumes.ge(0))
+    return daily_value.rolling(20).mean().shift(1).to_numpy()
+
+
+def _liquid_rebalance(marked, equity, target, adv, config, cost_rate):
+    """Cap each order and fund exposure additions from post-fee equity."""
+    available = np.isfinite(adv) & (adv > 0)
+    root_adv = np.sqrt(np.where(available, adv, np.inf))
+
+    def fees(trades):
+        notional = np.abs(trades)
+        commission = notional * (config.commission_bps / 10000)
+        impact = (config.impact_bps_per_sqrt_adv / 10000) * (np.sqrt(notional) / root_adv)
+        slippage = notional * (config.slippage_bps / 10000 + impact)
+        return commission, slippage
+
+    def total_cost(trades):
+        return sum(component.sum() for component in fees(trades))
+
+    desired = _funded_rebalance(marked, equity, target, cost_rate)
+    if config.impact_bps_per_sqrt_adv and available.any() and not np.array_equal(desired, marked):
+        # Post-fee equity plus convex turnover fees equals the available equity.
+        # Seek the upper root if expensive liquidation makes equity=0 infeasible.
+        def gap(net):
+            return net + total_cost(target * net - marked) - equity
+
+        tolerance = 4 * np.spacing(equity)
+        lower = 0.0
+        if gap(lower) > 0:
+            lower = minimize_scalar(gap, bounds=(0, equity), method="bounded",
+                                    options={"xatol": tolerance}).x
+        if gap(lower) <= 0:
+            desired = target * brentq(gap, lower, equity, xtol=tolerance)
+    requested = desired - marked
+    if config.max_adv_participation < 1:
+        cap = np.where(available, adv * config.max_adv_participation, 0)
+        clipped = np.clip(requested, -cap, cap)
+    else:
+        clipped = requested
+
+    # Move toward the target without increasing each sleeve's gross exposure.
+    # A position flip closes through zero before it consumes capacity to reopen.
+    bounded = marked + clipped
+    same_side = np.sign(marked) == np.sign(bounded)
+    minimum = np.where(same_side, np.sign(marked) * np.minimum(np.abs(marked), np.abs(bounded)), 0.0)
+    exits = minimum - marked
+    additions = clipped - exits
+
+    def funded(trades):
+        return np.abs(marked + trades).sum() + total_cost(trades) <= equity
+
+    trades = clipped
+    if not funded(clipped):
+        # Gross requirements and fees only increase from the minimum-exposure point.
+        # When limits prevent deleveraging fully, make the permitted reductions only.
+        low, high = 0.0, 1.0
+        if funded(exits):
+            for _ in range(48):
+                fraction = (low + high) / 2
+                if funded(exits + fraction * additions):
+                    low = fraction
+                else:
+                    high = fraction
+        trades = exits + low * additions
+    return trades, requested, *fees(trades)
+
+
+def simulate_targets(prices, targets, config, signals=None, volumes=None):
     """Execute close-t decisions at the next common close, including initial entry.
 
     The last decision cannot execute. Open holdings remain marked at the final
-    close; no terminal liquidation fee is fabricated. Units use adjusted prices
-    and are synthetic fractional units, not split-adjusted brokerage quantities.
+    close. Holdings use synthetic fractional units. The long/short gross target
+    is capped at 1x. Price moves and unfilled orders can leave existing exposure
+    above that cap, but no additional gross is opened at a constrained rebalance.
+    With active liquidity settings, orders are repriced on the next decision;
+    any unfilled balance is canceled. A cap requires positive measured ADV to
+    fill. Without a cap, unknown ADV uses base slippage only.
     """
     config.validate()
     prices, excluded = _prepared_prices(prices)
@@ -145,14 +242,19 @@ def simulate_targets(prices, targets, config, signals=None):
     targets = targets.reindex(index=prices.index, columns=prices.columns).astype(float)
     rows = targets.notna().any(axis=1)
     active = targets.loc[rows]
+    signed = config.strategy == LONG_SHORT
+    gross = active.abs().sum(axis=1) if signed else active.sum(axis=1)
     if (active.isna().any().any() or not np.isfinite(active).all().all()
-            or (active < 0).any().any() or (active.sum(axis=1) > 1 + 1e-10).any()):
+            or (not signed and (active < 0).any().any()) or (gross > 1 + 1e-10).any()):
+        if signed:
+            raise ValueError("Long/short targets must be complete and gross at most 100%.")
         raise ValueError("Targets must be complete, non-negative and sum to at most 100%.")
     # A tolerated floating-point overshoot must not create equity or borrowed cash.
-    targets.loc[rows] = active.div(active.sum(axis=1).clip(lower=1.0), axis=0)
+    targets.loc[rows] = active.div(gross.clip(lower=1.0), axis=0)
+    adv = _historical_adv(prices, volumes) if volumes is not None and config.uses_liquidity else None
     units = np.zeros(len(prices.columns))
     cash = config.initial_capital
-    equity_values, allocations, ledger, costs = [], [], [], []
+    equity_values, allocations, ledger, costs, orders = [], [], [], [], []
     values = prices.to_numpy()
     target_values = targets.to_numpy()
     total_rate = (config.commission_bps + config.slippage_bps) / 10000
@@ -162,44 +264,125 @@ def simulate_targets(prices, targets, config, signals=None):
             cash *= (1 + config.cash_rate) ** (days / 365.25)
         marked = units * values[i]
         equity = float(cash + marked.sum())
+        if signed and equity <= 0:
+            raise ValueError(f"Long/short equity was exhausted at the {timestamp:%Y-%m-%d} close.")
         commission = slippage = 0.0
         if i and np.isfinite(target_values[i - 1]).all():
-            desired = _funded_rebalance(marked, equity, target_values[i - 1], total_rate)
-            trades = desired - marked
+            if adv is None:
+                desired = _funded_rebalance(marked, equity, target_values[i - 1], total_rate)
+                trades = desired - marked
+                notional = np.abs(trades)
+                trade_commission = notional * config.commission_bps / 10000
+                trade_slippage = notional * config.slippage_bps / 10000
+                commission = float(notional.sum() * config.commission_bps / 10000)
+                slippage = float(notional.sum() * config.slippage_bps / 10000)
+            else:
+                trades, requested, trade_commission, trade_slippage = _liquid_rebalance(
+                    marked, equity, target_values[i - 1], adv[i], config, total_rate)
+                desired = marked + trades
+                commission, slippage = float(trade_commission.sum()), float(trade_slippage.sum())
+                for j in np.flatnonzero(requested):
+                    filled = abs(float(trades[j]))
+                    unfilled = abs(float(requested[j] - trades[j]))
+                    if np.isclose(filled, abs(requested[j]), atol=0.0, rtol=1e-12):
+                        status = "Filled"
+                    else:
+                        status = "Partial" if filled else "Unfilled"
+                    effective_bps = trade_slippage[j] / filled * 10000 if filled else np.nan
+                    orders.append([prices.index[i - 1], timestamp, prices.columns[j], float(requested[j]),
+                                   float(trades[j]), unfilled, adv[i, j], effective_bps, status])
             # Every holding change and fee must be reconstructible from the ledger.
             for j in np.flatnonzero(trades):
-                notional = abs(float(trades[j]))
-                fee = notional * config.commission_bps / 10000
-                slip = notional * config.slippage_bps / 10000
-                ledger.append([prices.index[i - 1], timestamp, prices.columns[j],
-                               "Buy" if trades[j] > 0 else "Sell", float(trades[j] / values[i, j]),
-                               values[i, j], notional, fee, slip, config.strategy])
-            commission = float(np.abs(trades).sum() * config.commission_bps / 10000)
-            slippage = float(np.abs(trades).sum() * config.slippage_bps / 10000)
+                row = [prices.index[i - 1], timestamp, prices.columns[j],
+                       "Buy" if trades[j] > 0 else "Sell", float(trades[j] / values[i, j]),
+                       values[i, j], abs(float(trades[j])), trade_commission[j], trade_slippage[j],
+                       config.strategy]
+                if signed:
+                    row.append(float(trades[j]))
+                ledger.append(row)
             units = desired / values[i]
-            cash = max(0.0, equity - desired.sum() - commission - slippage)
+            if adv is None:
+                remaining = equity - desired.sum() - commission - slippage
+            else:
+                remaining = cash - trades.sum() - commission - slippage
+                if remaining < -16 * np.spacing(equity):
+                    raise ValueError(f"Trading costs exceeded available cash at the {timestamp:%Y-%m-%d} close.")
+            cash = max(0.0, remaining) if not signed else remaining
             marked = desired
             equity = float(cash + marked.sum())
+            if (signed or adv is not None) and (equity <= 0 or not np.isfinite(equity)):
+                raise ValueError(f"Trading costs exhausted equity at the {timestamp:%Y-%m-%d} close.")
         equity_values.append(equity)
         allocations.append([*(marked / equity), cash / equity])
         costs.append([commission, slippage])
     equity = pd.Series(equity_values, index=prices.index, name="Strategy")
     return BacktestResult(config, equity, equity.pct_change(fill_method=None).iloc[1:],
                           pd.DataFrame(allocations, index=prices.index, columns=[*prices.columns, "Cash"]),
-                          pd.DataFrame(ledger, columns=LEDGER_COLUMNS),
+                          pd.DataFrame(ledger, columns=[*LEDGER_COLUMNS, "Signed notional"] if signed else LEDGER_COLUMNS),
                           pd.DataFrame(costs, index=prices.index, columns=["Commission", "Slippage"]),
-                          signals if signals is not None else pd.DataFrame(index=prices.index), targets, excluded)
+                          signals if signals is not None else pd.DataFrame(index=prices.index), targets, excluded,
+                          pd.DataFrame(orders, columns=ORDER_COLUMNS) if adv is not None else None)
 
 
-def run_backtest(prices, weights=None, config=None):
+def run_backtest(prices, weights=None, config=None, volumes: pd.DataFrame | None = None):
+    """Run on common closes. Volume is in units compatible with each price quote."""
     config = config or BacktestConfig()
     config.validate()
     common, excluded = _prepared_prices(prices)
     w = normalized_weights(common.columns, weights)
     targets, signals = strategy_targets(common, w, config)
-    result = simulate_targets(common, targets, config, signals)
+    result = simulate_targets(common, targets, config, signals, volumes)
     result.excluded_rows = excluded
     return result
+
+
+def split_is_oos(result, split_date, *, risk_free_rate=0.0):
+    """Split one continuous run at the last observed close on or before the date.
+
+    The split close ends IS and is the opening wealth baseline for OOS. Costs
+    and gross turnover belong to the window containing their execution date.
+    Turnover is absolute traded notional / mean pre-trade equity per window.
+    """
+    split = pd.to_datetime(split_date, utc=True)
+    index = result.equity.index
+    cut = -1 if pd.isna(split) else index.searchsorted(split.tz_convert(None).normalize(), side="right") - 1
+    if not 0 < cut < len(index) - 1:
+        raise ValueError("Choose a split date with at least one return in each window.")
+    rows = {}
+    for label, path in (("IS", result.equity.iloc[:cut + 1]), ("OOS", result.equity.iloc[cut:])):
+        returns = result.returns.reindex(path.index[1:])
+        stats = performance_stats(returns, risk_free_rate, start=path.index[0])
+        costs = result.costs.reindex(returns.index).sum(axis=1)
+        fills = result.ledger[result.ledger["Execution date"].isin(returns.index)]
+        rows[label] = {"CAGR": stats["cagr"], "Annualized volatility": stats["volatility"],
+                       "Sharpe": stats["sharpe"], "Max drawdown": stats["max_drawdown"],
+                       "Total costs": costs.sum(),
+                       "Turnover": fills["Notional"].sum() / (path.iloc[1:] + costs).mean(),
+                       "Net return": stats["total_return"]}
+    return pd.DataFrame(rows)
+
+
+def parameter_sensitivity_grid(prices, weights, base_config, lookbacks, slippage_grid, volumes=None,
+                               *, split_date=None, risk_free_rate=0.0):
+    """Lookbacks by (metric, slippage bps) on full history or a fixed later window."""
+    lookbacks = list(dict.fromkeys(lookbacks))
+    slippage_grid = list(dict.fromkeys(slippage_grid))
+    columns = pd.MultiIndex.from_product(
+        [["Sharpe", "Net return"], slippage_grid], names=["Metric", "Slippage (bps)"])
+    grid = pd.DataFrame(index=pd.Index(lookbacks, name="Lookback"), columns=columns, dtype=float)
+    for lookback in lookbacks:
+        for slippage in slippage_grid:
+            config = replace(base_config, lookback=lookback, slippage_bps=slippage)
+            result = run_backtest(prices, weights, config, volumes)
+            if split_date is None:
+                stats = result.stats(risk_free_rate)
+                sharpe, net_return = stats["sharpe"], stats["total_return"]
+            else:
+                stats = split_is_oos(result, split_date, risk_free_rate=risk_free_rate)["OOS"]
+                sharpe, net_return = stats["Sharpe"], stats["Net return"]
+            grid.at[lookback, ("Sharpe", slippage)] = sharpe
+            grid.at[lookback, ("Net return", slippage)] = net_return
+    return grid
 
 
 def validation_windows(equity, risk_free_rate=0.0, train_fraction=0.7):
@@ -292,7 +475,7 @@ def drawdown_episodes(wealth):
     return pd.DataFrame(rows).sort_values("Drawdown").reset_index(drop=True) if rows else pd.DataFrame()
 
 
-def run_manifest(result, prices, weights, benchmark, risk_free_rate=0.0, context=None):
+def run_manifest(result, prices, weights, benchmark, risk_free_rate=0.0, context=None, *, volumes=None):
     """Portable settings plus data fingerprint; prices remain a separate export."""
     prices = prices.reindex(index=result.equity.index)
     digest = hashlib.sha256(prices.to_csv(index_label="Date").encode()).hexdigest()
@@ -306,6 +489,14 @@ def run_manifest(result, prices, weights, benchmark, risk_free_rate=0.0, context
                 "data": "Yahoo split/dividend-adjusted closes; fixed present-day universe",
                 "costs": "Commission and slippage in bps per side on absolute traded notional",
                 "terminal_positions": "Marked at final close; no forced liquidation"}
+    if result.config.strategy != LONG_SHORT and not result.config.uses_liquidity:
+        # Keep historical recipe hashes stable when running the same legacy settings.
+        manifest["config"].pop("impact_bps_per_sqrt_adv")
+        manifest["config"].pop("max_adv_participation")
+    if volumes is not None and result.orders is not None:
+        volume_inputs = normalize_observation_dates(volumes).reindex(index=prices.index, columns=weights.keys())
+        manifest["volume_sha256"] = hashlib.sha256(volume_inputs.to_csv(index_label="Date").encode()).hexdigest()
+        manifest["costs"] += "; optional square-root impact and participation use prior 20 closes' ADV"
     manifest["run_id"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:12]
     return manifest
 

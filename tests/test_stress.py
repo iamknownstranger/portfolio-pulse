@@ -77,3 +77,23 @@ def test_fifo_realized_pnl_includes_both_sides_fees():
     assert audit["realized_closing_pnl"] == pytest.approx(expected)
     assert audit["top_3_trade_pnl_concentration"] == pytest.approx(1)
     assert audit["open_positions"] == {}
+
+
+def test_fifo_audit_handles_short_entry_cover_and_flip_with_fees():
+    from common.backtesting import simulate_targets
+
+    p = pd.DataFrame({"A": [100., 100., 90., 95.]}, index=pd.date_range("2024-01-01", periods=4))
+    targets = pd.DataFrame({"A": [-1., 1., np.nan, np.nan]}, index=p.index)
+    result = simulate_targets(p, targets, BacktestConfig(
+        strategy="Long/Short Trend", initial_capital=1000, commission_bps=100, slippage_bps=0,
+    ))
+    audit = audit_backtest_result(result, prices=p)
+    entry, flip = result.ledger.iloc[0], result.ledger.iloc[1]
+    # Only the short-cover portion of the reversal realizes P&L.
+    cover_units = abs(entry["Units"])
+    flip_fee = flip["Commission"] + flip["Slippage"]
+    expected = cover_units * (100 - 90) - entry["Commission"] - flip_fee * cover_units / abs(flip["Units"])
+    assert audit["realized_closing_pnl"] == pytest.approx(expected)
+    assert audit["open_positions"]["A"]["units"] > 0
+    open_pnl = audit["open_positions"]["A"]["unrealized_pnl"]
+    assert result.equity.iloc[-1] - 1000 == pytest.approx(expected + open_pnl)

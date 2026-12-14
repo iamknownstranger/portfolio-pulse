@@ -7,9 +7,9 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal, assert_series_equal
 
-from common.backtesting import (BacktestConfig, decision_dates, drawdown_episodes, rolling_windows,
-                                run_backtest, run_manifest, signal_deciles, signal_observations,
-                                simulate_targets, validation_windows)
+from common.backtesting import (BacktestConfig, LONG_SHORT, decision_dates, drawdown_episodes,
+                                parameter_sensitivity_grid, rolling_windows, run_backtest, run_manifest,
+                                signal_deciles, signal_observations, simulate_targets, split_is_oos, validation_windows)
 
 
 @pytest.fixture
@@ -216,3 +216,106 @@ def test_walk_forward_refits_only_on_past_data_and_compounds_disjoint_folds(monk
                                       test_observations=20, config=config())
     assert_frame_equal(result.weights.iloc[:2], changed.weights.iloc[:2])
     assert_series_equal(result.result.equity.loc[:history.index[50]], changed.result.equity.loc[:history.index[50]])
+
+
+
+def test_long_short_trend_executes_next_close_and_tracks_signed_notional():
+    dates = pd.bdate_range("2024-01-02", periods=5)
+    prices = pd.DataFrame({"A": [100., 101., 102., 111., 122.1],
+                           "B": [100., 99., 98., 90., 81.]}, index=dates)
+    settings = config(strategy=LONG_SHORT, lookback=2)
+    result = run_backtest(prices, config=settings)
+    assert result.targets.loc[dates[2]].tolist() == [.5, -.5]
+    assert result.equity.loc[dates[3]] == settings.initial_capital
+    first = result.ledger[result.ledger["Execution date"] == dates[3]]
+    assert first["Signal date"].tolist() == [dates[2], dates[2]]
+    assert first["Signed notional"].tolist() == [5000., -5000.]
+    assert first["Units"].tolist() == pytest.approx([5000 / 111, -5000 / 90])
+    assert first["Notional"].tolist() == [5000., 5000.]
+    assert result.equity.loc[dates[4]] == pytest.approx(11000.)
+    assert result.allocations.drop(columns="Cash").abs().sum(axis=1).tolist() == pytest.approx([0, 0, 0, 1, 1])
+
+
+def test_prior_twenty_day_adv_drives_partial_fills_and_square_root_impact():
+    dates = pd.bdate_range("2024-01-02", periods=24)
+    prices = pd.DataFrame({"A": 1.}, index=dates)
+    volume = pd.DataFrame({"A": 1000.}, index=dates)
+    settings = config(frequency="Daily", initial_capital=1000., slippage_bps=5.,
+                      max_adv_participation=.1, impact_bps_per_sqrt_adv=100.)
+    result = run_backtest(prices, config=settings, volumes=volume)
+    assert set(result.orders.loc[result.orders["Execution date"] < dates[20], "Fill status"]) == {"Unfilled"}
+    fill = result.ledger.iloc[0]
+    assert fill["Signal date"] == dates[19]
+    assert fill["Execution date"] == dates[20]
+    assert fill["Notional"] == pytest.approx(100.)
+    expected_bps = 5. + 100. * np.sqrt(100. / 1000.)
+    assert fill["Slippage"] == pytest.approx(100. * expected_bps / 10000.)
+    order = result.orders[result.orders["Execution date"] == dates[20]].iloc[0]
+    assert order["Fill status"] == "Partial"
+    assert order["Prior 20-day ADV"] == 1000.
+    assert order["Effective slippage (bps)"] == pytest.approx(expected_bps)
+    assert order["Requested notional"] == pytest.approx(
+        order["Filled notional"] + order["Unfilled notional"])
+    volume.loc[dates[20]:, "A"] = 10000.
+    changed = run_backtest(prices, config=settings, volumes=volume)
+    assert_frame_equal(result.ledger.iloc[:1], changed.ledger.iloc[:1])
+    assert changed.ledger.iloc[1]["Notional"] > result.ledger.iloc[1]["Notional"]
+
+
+def test_uncapped_square_root_impact_funds_target_weights_after_fees():
+    dates = pd.bdate_range("2024-01-02", periods=22)
+    prices = pd.DataFrame({"A": 100., "B": 100.}, index=dates)
+    volumes = pd.DataFrame({"A": 100., "B": 25.}, index=dates)
+    targets = pd.DataFrame({"A": np.nan, "B": np.nan}, index=dates)
+    targets.loc[dates[19]] = [.5, -.5]
+    targets.loc[dates[20]] = [.1, -.2]
+    settings = config(strategy=LONG_SHORT, commission_bps=7., slippage_bps=11., impact_bps_per_sqrt_adv=125.)
+    result = simulate_targets(prices, targets, settings, volumes=volumes)
+    np.testing.assert_allclose(result.allocations.loc[dates[20]:, ["A", "B"]], [[.5, -.5], [.1, -.2]], atol=1e-12)
+    assert result.orders["Fill status"].tolist() == ["Filled"] * 4
+    costs = result.ledger[["Commission", "Slippage"]].to_numpy().sum()
+    assert result.equity.iloc[-1] == pytest.approx(settings.initial_capital - costs)
+
+
+def test_adv_cap_never_funds_an_opening_order_with_an_unfilled_exit():
+    dates = pd.bdate_range("2024-01-02", periods=22)
+    prices = pd.DataFrame({"A": 1., "B": 1.}, index=dates)
+    volumes = pd.DataFrame({"A": 100., "B": 10000.}, index=dates)
+    volumes.loc[dates[0], "A"] = 100000.
+    targets = pd.DataFrame({"A": np.nan, "B": np.nan}, index=dates)
+    targets.loc[dates[19]] = [1., 0.]
+    targets.loc[dates[20]] = [0., 1.]
+    result = simulate_targets(prices, targets, config(initial_capital=1000., max_adv_participation=.2),
+                              volumes=volumes)
+    assert result.allocations.loc[dates[20]].to_dict() == pytest.approx({"A": 1., "B": 0., "Cash": 0.})
+    assert result.allocations.loc[dates[21]].to_dict() == pytest.approx({"A": .98, "B": .02, "Cash": 0.})
+    assert result.orders.loc[result.orders["Execution date"] == dates[21], "Fill status"].tolist() == ["Partial", "Partial"]
+
+
+def test_explicit_split_keeps_each_return_cost_and_first_oos_fill(prices):
+    result = run_backtest(prices, config=config(frequency="Daily", commission_bps=17., slippage_bps=25.))
+    split = result.equity.index[2]
+    table = split_is_oos(result, split)
+    assert (1 + table.loc["Net return"]).prod() == pytest.approx(result.equity.iloc[-1] / result.equity.iloc[0])
+    assert table.loc["Total costs"].sum() == pytest.approx(result.costs.to_numpy().sum())
+    assert table.loc["Net return", "OOS"] == pytest.approx(result.equity.iloc[-1] / result.equity.loc[split] - 1)
+    first_oos = result.equity.index[3]
+    oos_fills = result.ledger[result.ledger["Execution date"] >= first_oos]
+    oos_equity = (result.equity + result.costs.sum(axis=1)).loc[first_oos:]
+    assert table.loc["Turnover", "OOS"] == pytest.approx(oos_fills["Notional"].sum() / oos_equity.mean())
+    for invalid in (None, pd.NaT, result.equity.index[0], result.equity.index[-1]):
+        with pytest.raises(ValueError, match="split date"):
+            split_is_oos(result, invalid)
+
+
+def test_sensitivity_grid_scores_fixed_configurations_on_the_requested_oos_window():
+    dates = pd.bdate_range("2024-01-02", periods=65)
+    prices = pd.DataFrame({"A": 100. + np.arange(len(dates)) + np.sin(np.arange(len(dates)))}, index=dates)
+    settings = config(strategy=LONG_SHORT)
+    grid = parameter_sensitivity_grid(prices, None, settings, [15, 25], [5., 50.], split_date=dates[40])
+    assert grid.shape == (2, 4)
+    for lookback, slippage in [(15, 5.), (25, 50.)]:
+        standalone = run_backtest(prices, config=replace(settings, lookback=lookback, slippage_bps=slippage))
+        split = split_is_oos(standalone, dates[40])
+        for metric in ["Sharpe", "Net return"]:
+            assert grid.loc[lookback, (metric, slippage)] == pytest.approx(split.loc[metric, "OOS"])

@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal, assert_series_equal
 
-from common.backtesting import (BacktestConfig, decision_dates, rolling_windows, run_backtest,
+from common.backtesting import (BacktestConfig, LONG_SHORT, decision_dates, rolling_windows, run_backtest,
                                 run_manifest, simulate_targets, walk_forward_allocation)
 
 
@@ -253,3 +253,80 @@ def test_target_assets_cannot_be_silently_dropped_or_duplicated(columns):
     targets.iloc[0, 0] = 1
     with pytest.raises(ValueError, match='asset'):
         simulate_targets(prices, targets, BacktestConfig())
+
+
+
+def test_signed_liquidity_ledger_replays_short_cash_costs_and_reversals():
+    prices = history(observations=80)
+    volume = 80000 / prices
+    settings = BacktestConfig(strategy=LONG_SHORT, lookback=7, cash_rate=.025, commission_bps=4.,
+                              slippage_bps=7., impact_bps_per_sqrt_adv=100., max_adv_participation=.11)
+    result = run_backtest(prices, config=settings, volumes=volume)
+    assert (result.allocations[prices.columns] < 0).any().any()
+    assert (result.allocations[prices.columns] > 0).any().any()
+    units = pd.Series(0., index=prices.columns)
+    cash = settings.initial_capital
+    previous = prices.index[0]
+    for timestamp, row in prices.iterrows():
+        cash *= (1 + settings.cash_rate) ** ((timestamp - previous).days / 365.25)
+        fills = result.ledger[result.ledger["Execution date"] == timestamp]
+        for trade in fills.to_dict("records"):
+            assert trade["Signal date"] == previous
+            assert trade["Signed notional"] == pytest.approx(trade["Units"] * row[trade["Asset"]])
+            assert trade["Notional"] <= 80000 * settings.max_adv_participation + 1e-8
+            cash -= trade["Signed notional"] + trade["Commission"] + trade["Slippage"]
+            units[trade["Asset"]] += trade["Units"]
+        expected = cash + (units * row).sum()
+        assert result.equity.loc[timestamp] == pytest.approx(expected, rel=1e-13)
+        assert cash >= -1e-7
+        np.testing.assert_allclose(result.allocations.loc[timestamp, prices.columns], units * row / expected, atol=1e-12)
+        previous = timestamp
+    np.testing.assert_allclose(result.ledger[["Commission", "Slippage"]].sum(), result.costs.sum())
+
+
+def test_default_volume_opt_in_does_not_change_legacy_economics_or_provenance():
+    prices = history(observations=30)
+    weights = pd.Series(1 / len(prices.columns), index=prices.columns)
+    volume = 80000 / prices
+    legacy = run_backtest(prices, weights)
+    unchanged = run_backtest(prices, weights, volumes=volume)
+    assert_series_equal(legacy.equity, unchanged.equity)
+    assert_frame_equal(legacy.ledger, unchanged.ledger)
+    assert unchanged.orders is None
+    assert run_manifest(legacy, prices, weights, "SPY") == run_manifest(
+        unchanged, prices, weights, "SPY", volumes=volume)
+    settings = BacktestConfig(impact_bps_per_sqrt_adv=30.)
+    first = run_backtest(prices, weights, settings, volumes=volume)
+    revised = volume * 2
+    first_manifest = run_manifest(first, prices, weights, "SPY", volumes=volume)
+    assert "volume_sha256" in first_manifest
+    assert first_manifest["run_id"] != run_manifest(first, prices, weights, "SPY", volumes=revised)["run_id"]
+
+
+def test_future_price_and_volume_mutations_cannot_change_previous_long_short_execution():
+    prices = history(observations=70)
+    volumes = 50000 / prices
+    settings = BacktestConfig(strategy=LONG_SHORT, lookback=10, impact_bps_per_sqrt_adv=50.,
+                              max_adv_participation=.02)
+    first = run_backtest(prices, config=settings, volumes=volumes)
+    changed_prices = prices.copy()
+    changed_volume = volumes.copy()
+    changed_prices.iloc[45:] *= 1.05
+    changed_volume.iloc[45:] *= 4
+    second = run_backtest(changed_prices, config=settings, volumes=changed_volume)
+    assert_series_equal(first.equity.iloc[:45], second.equity.iloc[:45])
+    assert_frame_equal(first.targets.iloc[:45], second.targets.iloc[:45])
+    assert_frame_equal(first.ledger[first.ledger["Execution date"] < prices.index[45]],
+                       second.ledger[second.ledger["Execution date"] < prices.index[45]])
+
+
+def test_impact_only_rebalances_with_base_fees_during_adv_warmup():
+    prices = history(observations=20, seed=11)
+    volume = 50000 / prices
+    settings = BacktestConfig(frequency="Daily", initial_capital=50000., impact_bps_per_sqrt_adv=200.)
+    impact = run_backtest(prices, config=settings, volumes=volume)
+    baseline = run_backtest(prices, config=replace(settings, impact_bps_per_sqrt_adv=0.))
+    assert len(impact.ledger) > 0
+    np.testing.assert_allclose(impact.equity, baseline.equity, rtol=1e-13)
+    assert (impact.allocations["Cash"] >= 0).all()
+    assert impact.orders["Effective slippage (bps)"].to_numpy() == pytest.approx(settings.slippage_bps)

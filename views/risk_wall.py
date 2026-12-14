@@ -1,32 +1,162 @@
-from common.presentation import page_header
+import csv
 import json
+from decimal import Decimal
+from io import StringIO
 
 import numpy as np
+import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from common.clearing_recon import (
+    BROKER_REQUIRED, INTERNAL_REQUIRED, reconcile_clearing_statement, sample_clearing_datasets,
+    sample_clearing_replay,
+)
 from common.portfolio import drawdowns
 from common.portfolio_ui import format_value, headline_metrics, load_portfolio, model_methodology
-from common.sidebar import portfolio_filters
+from common.presentation import page_header
 from common.research_ui import render_drawdown_episodes
+from common.sidebar import portfolio_filters
+
+
+def read_clearing_csv(upload):
+    data = StringIO(upload.getvalue().decode("utf-8-sig"), newline="")
+    rows = (row for row in csv.reader(data, strict=True) if row)
+    columns = next(rows, None)
+    if not columns:
+        raise ValueError(f"{upload.name} needs a CSV header.")
+    columns = [name.strip().lower() for name in columns]
+    records = []
+    for line_number, row in enumerate(rows, 2):
+        if len(row) != len(columns):
+            raise ValueError(f"{upload.name} record {line_number} must have {len(columns)} fields.")
+        records.append(row)
+    return pd.DataFrame(records, columns=columns, dtype=object)
+
+
+def format_usd(value):
+    if value is None:
+        return "—"
+    prefix = "-$" if value < 0 else "$"
+    return f"{prefix}{value.copy_abs():,.2f}"
+
+
+def clearing_row_color(value):
+    if value == "MATCHED":
+        return "background-color: #184C3E; color: #DAF8E8"
+    if value:
+        return "background-color: #632A39; color: #FFE9EE"
+    return ""
+
+
+def render_clearing_recon():
+    source = st.radio(
+        "Statement source", ["FFA sample with breaks", "Clean FFA sample", "Upload CSVs"],
+        horizontal=True, key="clearing_source",
+    )
+    if source == "Upload CSVs":
+        with st.expander("CSV columns and conventions"):
+            st.markdown(f"**Internal positions** · `{', '.join(INTERNAL_REQUIRED)}`")
+            st.markdown(f"**Broker statement** · `{', '.join(BROKER_REQUIRED)}`")
+            st.write(
+                "Use a single clearing account, business date and currency (USD), with one row per "
+                "contract, tenor and exchange. Each file needs a UTF-8 header. Use negative lots for shorts "
+                "and positive fees for charges."
+            )
+            st.write(
+                "In the internal file, use `previous_settle_price` for carried lots. Leave it blank to use "
+                "`avg_entry_price` on new lots. For intraday trades, provide `opening_lots` and `trade_cost`, "
+                "the sum of signed trade lots × multiplier × fill price in USD. Provide internal `fees` "
+                "when the desk has an estimate."
+            )
+            st.write(
+                "In the broker file, `initial_margin` is posted margin and `collateral` is the broker's "
+                "post-VM, post-fee collateral allocation. Supply both on every line to see their respective "
+                "portfolio totals."
+            )
+        left, right = st.columns(2)
+        internal_upload = left.file_uploader("Internal positions CSV", type="csv", key="internal_clearing_csv")
+        broker_upload = right.file_uploader("Broker statement CSV", type="csv", key="broker_clearing_csv")
+        if internal_upload is None or broker_upload is None:
+            return
+    try:
+        if source == "Upload CSVs":
+            internal = read_clearing_csv(internal_upload)
+            broker = read_clearing_csv(broker_upload)
+        else:
+            internal, broker = sample_clearing_datasets(with_breaks=source == "FFA sample with breaks")
+        result = reconcile_clearing_statement(internal, broker)
+    except (ValueError, csv.Error) as exc:
+        st.error(f"Unable to reconcile the statements. {exc}")
+        return
+
+    total = result.totals
+    st.caption(
+        "USD. Cash variance is broker minus desk for variation margin less fees. "
+        "The open break count counts affected contracts. Margin utilization uses required initial margin divided "
+        "by reported collateral."
+    )
+    kpis = [
+        ("Daily Variation Margin P&L", format_usd(total.internal_variation_margin)),
+        ("Initial Margin Posted", format_usd(total.initial_margin_posted)),
+        ("Margin Utilization %", "—" if total.margin_utilization is None else f"{total.margin_utilization:.2%}"),
+        ("Open Breaks Count", f"{total.open_break_count:,}"),
+        ("Total Cash Variance", format_usd(total.cash_variance)),
+    ]
+    for column, (label, value) in zip(st.columns(len(kpis)), kpis, strict=True):
+        column.metric(label, value)
+    balance = [
+        ("Margin required", total.initial_margin_required), ("Collateral", total.collateral),
+        ("Margin excess / deficit", total.margin_excess), ("Desk net exposure", total.net_exposure),
+        ("Gross cash variance", total.gross_cash_variance),
+    ]
+    st.caption(" · ".join(f"{label} {format_usd(value)}" for label, value in balance))
+    display = result.lines.map(lambda value: str(value) if isinstance(value, (Decimal, int)) else value)
+    st.dataframe(
+        display.style.map(clearing_row_color, subset=["status", "breaks"]),
+        column_config={name: name.replace("_", " ").capitalize() for name in display.columns},
+        hide_index=True, width="stretch",
+    )
+    st.download_button("Download daily reconciliation CSV", result.to_csv(), "clearing-reconciliation.csv",
+                       mime="text/csv", on_click="ignore")
+    if source != "Upload CSVs":
+        with st.expander("Replay the sample close"):
+            before, finalized = sample_clearing_replay()
+            st.caption("The event-time replay starts from the desk book, applies the intraday fill and "
+                       "restates the close when the last S10TC settlement quote arrives late.")
+            st.dataframe({
+                "Closing P&L (USD)": ["Before late quote", "Finalized replay", "Desk variation margin", "Replay variance"],
+                "Amount": list(map(format_usd, [before, finalized, total.internal_variation_margin,
+                                               finalized - total.internal_variation_margin])),
+            }, hide_index=True, width="stretch")
+
 
 page_header('Risk Wall',
             'Understand the losses behind the return, and what another shock could mean.', 'Equities / Risk')
+overview = st.container()
+losses, volatility, correlation, clearing = st.tabs(
+    ["Drawdowns & stress", "Volatility", "Correlations", "Clearing & margin recon"],
+    key="risk_wall_tab", on_change="rerun",
+)
+if clearing.open:
+    with clearing:
+        render_clearing_recon()
+    st.stop()
+
 symbols, start, end, *_ = portfolio_filters()
-portfolio = load_portfolio(symbols, start, end)
-stats = headline_metrics(portfolio)
+with overview:
+    portfolio = load_portfolio(symbols, start, end)
+    stats = headline_metrics(portfolio)
+    st.subheader("One-day loss estimates")
+    st.caption("All three estimates below use a 95% confidence level and a one-observation horizon. Historical losses can exceed them.")
+    cols = st.columns(3)
+    for col, label, key, help_text in [
+        (cols[0], "Historical VaR · 95%", "var_95", "5th percentile of observed returns, expressed as a non-negative loss."),
+        (cols[1], "Expected shortfall · 95%", "cvar_95", "Average loss in the worst 5% of observations."),
+        (cols[2], "EWMA VaR · 95%", "ewma_var_95", "Normal approximation with daily EWMA second moment, decay 0.94; no annualization."),
+    ]:
+        col.metric(label, format_value(stats[key], True), help=help_text)
 
-st.subheader("One-day loss estimates")
-st.caption("All three estimates below use a 95% confidence level and a one-observation horizon. Historical losses can exceed them.")
-cols = st.columns(3)
-for col, label, key, help_text in [
-    (cols[0], "Historical VaR · 95%", "var_95", "5th percentile of observed returns, expressed as a non-negative loss."),
-    (cols[1], "Expected shortfall · 95%", "cvar_95", "Average loss in the worst 5% of observations."),
-    (cols[2], "EWMA VaR · 95%", "ewma_var_95", "Normal approximation with daily EWMA second moment, decay 0.94; no annualization."),
-]:
-    col.metric(label, format_value(stats[key], True), help=help_text)
-
-losses, volatility, correlation = st.tabs(["Drawdowns & stress", "Volatility", "Correlations"])
 with losses:
     dd = drawdowns(portfolio.wealth) * 100
     fig = px.area(x=dd.index, y=dd, labels={"x": "Date", "y": "Drawdown (%)"},

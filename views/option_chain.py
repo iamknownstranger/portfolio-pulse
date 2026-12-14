@@ -1,13 +1,16 @@
 from common.presentation import page_header
 import streamlit as st
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import yfinance as yf
 import requests
 import time
 from datetime import datetime
 
 from common.options import (
+    calculate_black76_price_and_greeks,
     calculate_max_pain,
     process_nse_data,
     process_yfinance_data,
@@ -145,7 +148,7 @@ def plot_oi_and_iv_charts(df, current_price):
     fig_oi.update_layout(title="<b>Open Interest Analysis</b>", barmode='group',
                           xaxis_title="Strike Price", yaxis_title="Open Interest",
                           hovermode='x unified', legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-    st.plotly_chart(fig_oi, use_container_width=True)
+    st.plotly_chart(fig_oi, width="stretch")
     
     st.markdown("---")
     fig_iv = go.Figure()
@@ -157,7 +160,7 @@ def plot_oi_and_iv_charts(df, current_price):
     fig_iv.update_layout(title="<b>Implied Volatility (IV) Smile/Skew</b>",
                           xaxis_title="Strike Price", yaxis_title="Implied Volatility (%)",
                           hovermode='x unified', legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-    st.plotly_chart(fig_iv, use_container_width=True)
+    st.plotly_chart(fig_iv, width="stretch")
 
 def show_trading_insights(df, current_price):
     """Displays actionable trading insights based on processed data."""
@@ -233,7 +236,7 @@ def find_strategic_options(df, current_price):
             st.dataframe(top_calls[call_display_cols].head(3).style.format({
                 'CE_LTP': '₹{:,.2f}', 'CE_IV': '{:.2f}%', 'CE_Delta': '{:.2f}',
                 'CE_Theta': '₹{:,.2f}', 'Score': '{:.2f}'
-            }), use_container_width=True)
+            }), width="stretch")
         else:
             st.write("No suitable calls found.")
             
@@ -243,109 +246,162 @@ def find_strategic_options(df, current_price):
             st.dataframe(top_puts[put_display_cols].head(3).style.format({
                 'PE_LTP': '₹{:,.2f}', 'PE_IV': '{:.2f}%', 'PE_Delta': '{:.2f}',
                 'PE_Theta': '₹{:,.2f}', 'Score': '{:.2f}'
-            }), use_container_width=True)
+            }), width="stretch")
         else:
             st.write("No suitable puts found.")
 
-# --- MAIN APP LAYOUT ---
-page_header("Option Chain", "Open interest, implied volatility and Greeks for index options.",
+
+def render_black76():
+    st.caption("Price a European option on a futures contract using your own inputs. "
+               "Values are per quote unit.")
+    first, second, third = st.columns(3)
+    futures = first.number_input("Futures price (F)", min_value=0.01, value=100.0, step=1.0)
+    strike = second.number_input("Strike (K)", min_value=0.01, value=100.0, step=1.0)
+    days = third.number_input("Days to expiry", min_value=0, max_value=3650, value=90)
+    rate = first.number_input("Risk-free rate (%)", min_value=-20.0, max_value=50.0, value=4.0) / 100
+    iv = second.number_input("Implied volatility (%)", min_value=0.0, max_value=500.0, value=25.0) / 100
+    option_type = third.selectbox("Option type", ["call", "put"], format_func=str.title)
+    years = days / 365
+
+    values = calculate_black76_price_and_greeks(futures, strike, years, rate, iv, option_type)
+    labels = {"Price": "Model price", "Delta": "Delta", "Gamma": "Gamma",
+              "Theta": "Theta per day", "Vega": "Vega per vol point"}
+    scale = {"Theta": 1 / 365, "Vega": 0.01}
+    for col, (name, label) in zip(st.columns(len(labels)), labels.items()):
+        col.metric(label, f"{values[name] * scale.get(name, 1):,.4f}")
+
+    greek = st.selectbox("Greek in profile", ["Delta", "Gamma", "Theta", "Vega"], format_func=labels.__getitem__)
+    grid = np.linspace(0.6 * min(futures, strike), 1.4 * max(futures, strike), 151)
+    grid = np.unique(np.append(grid, [futures, strike]))
+    profile = [
+        calculate_black76_price_and_greeks(price, strike, years, rate, iv, option_type)
+        for price in grid
+    ]
+    payoff = np.maximum(0.0, grid - strike if option_type == "call" else strike - grid)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1)
+    fig.add_trace(go.Scatter(x=grid, y=[row["Price"] for row in profile], name="Model value"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=grid, y=payoff, name="Expiry payoff", line={"dash": "dash"}), row=1, col=1)
+    fig.add_trace(go.Scatter(x=grid, y=[row[greek] * scale.get(greek, 1) for row in profile],
+                             name=labels[greek], showlegend=False), row=2, col=1)
+    fig.add_vline(x=futures, line_dash="dot")
+    fig.update_yaxes(title_text="Price per quote unit", row=1, col=1)
+    fig.update_yaxes(title_text=labels[greek], row=2, col=1)
+    fig.update_xaxes(title_text="Futures price", row=2, col=1)
+    fig.update_layout(hovermode="x unified", legend={"orientation": "h"}, height=540)
+    st.plotly_chart(fig, width="stretch")
+
+
+def render_index_options():
+    with st.expander("From a chain snapshot to a testable strategy"):
+        st.write("These chains describe currently available contracts. Historical options research needs dated quotes, "
+                 "contract histories, spreads and settlement rules. A current chain cannot establish historical fills.")
+        st.page_link("views/backtest.py", label="Research stock & ETF allocation rules", icon=":material/science:")
+
+    header_cols = st.columns([2, 4, 1.2])
+    selected_index = header_cols[0].selectbox("Select Index", list(INDEX_SYMBOLS.keys()))
+    if header_cols[2].button("🔄 Refresh Data"):
+        st.cache_data.clear()
+        st.rerun()
+
+    with st.spinner(f"Fetching option data for {selected_index}..."):
+        raw_data, source, underlying_price = fetch_option_data(selected_index)
+
+    if source == "Error" or raw_data is None or underlying_price is None:
+        st.error("Could not fetch option data from any source. The APIs may be down or the symbol is unavailable. Please try again later.")
+        st.stop()
+
+    if source == "NSE":
+        st.markdown(f'<div class="success-message">✅ Loaded live data from NSE at {time.strftime("%H:%M:%S")}</div>', unsafe_allow_html=True)
+    else:
+        st.markdown(f'<div class="warning-message">⚠️ Loaded fallback data from yfinance at {time.strftime("%H:%M:%S")} (Live NSE data was unavailable)</div>', unsafe_allow_html=True)
+
+    if source == "NSE":
+        expiry_dates = raw_data.get('records', {}).get('expiryDates', [])
+        expiry_format, display_format = '%d-%b-%Y', '%d-%b-%Y'
+    else: # yfinance
+        expiry_dates = raw_data["expiryDates"]
+        expiry_format, display_format = '%Y-%m-%d', '%d-%b-%Y'
+
+    if not expiry_dates:
+        st.warning("No expiry dates found for this index.")
+        st.stop()
+
+    display_expiries = [datetime.strptime(d, expiry_format).strftime(display_format) for d in expiry_dates]
+    raw_to_display_map = dict(zip(expiry_dates, display_expiries))
+
+    selected_display_expiry = header_cols[1].selectbox("Select Expiry Date", display_expiries)
+    selected_raw_expiry = [d for d, display_d in raw_to_display_map.items() if display_d == selected_display_expiry][0]
+
+    if source == "NSE":
+        # option-chain-v3 serves a single expiry per request, so refetch for the
+        # user's selection (cached per index+expiry).
+        raw_data, source, underlying_price = fetch_option_data(selected_index, selected_raw_expiry)
+        if source != "NSE" or raw_data is None or underlying_price is None:
+            st.error(f"Could not fetch option data for expiry {selected_display_expiry}. Please try another expiry.")
+            st.stop()
+        df = process_nse_data(raw_data, selected_raw_expiry, underlying_price)
+    else: # yfinance
+        try:
+            chain = yf.Ticker(INDEX_SYMBOLS[selected_index]["yf"]).option_chain(selected_raw_expiry)
+        except Exception:
+            st.warning("The selected option expiry is unavailable from Yahoo Finance. Try another expiry or refresh later.")
+            st.stop()
+        df = process_yfinance_data(chain, selected_raw_expiry, underlying_price)
+
+    tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "🎛️ Strategy & Greeks", "📚 Trading Tips"])
+
+    with tab1:
+        create_summary_metrics(df, underlying_price)
+        plot_oi_and_iv_charts(df, underlying_price)
+
+    with tab2:
+        show_trading_insights(df, underlying_price)
+        st.markdown("---")
+        find_strategic_options(df, underlying_price)
+        st.markdown("---")
+        with st.expander("🔬 View Full Option Chain Data with Greeks", expanded=False):
+            st.dataframe(df.style.format("{:,.2f}"), width="stretch")
+
+    with tab3:
+        st.markdown("""
+        ### 📘 Positional Weekly Options Strategy Guide
+
+        This tool is designed to support a specific strategy: entering a positional trade on a **Tuesday or Wednesday** for the **next week's expiry**, primarily banking on the **Max Pain Theory**.
+
+        **✅ Entry Checklist (Tuesday/Wednesday):**
+        1.  **Select Your Intended Expiry:** The nearest available expiry appears first. Choose the date that matches your intended horizon.
+        2.  **Check Market Sentiment (Dashboard Tab):** Is the PCR bullish (>1.2) or bearish (<0.7)? This sets your initial directional bias.
+        3.  **Analyze IV Environment (Strategy Tab):**
+            - **Low IV (<12%)**: Favorable for buying options (they are cheaper).
+            - **High IV (>25%)**: Options are expensive. Be cautious; consider strategies that benefit from falling IV (e.g., credit spreads).
+        4.  **Identify Key Levels (Dashboard Tab):**
+            - **Max Pain**: This is the theoretical price where option writers (sellers) are most profitable. The market may gravitate towards this level by expiry.
+            - **Key Support/Resistance**: These are strong levels indicated by high Put and Call OI, respectively.
+        5.  **Consult the Strategy Dashboard (Strategy Tab):**
+            - If you are bullish and the spot price is below the Max Pain level, consider the "Top Calls".
+            - If you are bearish and the spot price is above the Max Pain level, consider the "Top Puts".
+            - This dashboard helps you find options with a good balance of directional exposure (Delta) and low time decay (Theta).
+        6.  **Review the Greeks (Full Data Table):**
+            - **Delta:** How much the option price moves for a ₹1 move in the index.
+            - **Theta:** How much value the option loses per day. **This is your primary cost as a positional buyer.**
+            - **Vega:** Sensitivity to Implied Volatility.
+
+        **🚨 Risk Management:**
+        - **Stop-Loss:** Always set a stop-loss on your premium, typically 25-30%.
+        - **Time Decay (Theta):** This strategy avoids the last few days of the expiry week when Theta decay is most rapid.
+        - **Profit Target:** Aim for a risk-reward ratio of at least 1:2.
+        """)
+
+
+page_header("Option Chain", "Open interest and Greeks for index options, and Black-76 for futures options.",
             "Equities / Derivatives")
-with st.expander("From a chain snapshot to a testable strategy"):
-    st.write("These chains describe currently available contracts. Historical options research needs dated quotes, "
-             "contract histories, spreads and settlement rules. A current chain cannot establish historical fills.")
-    st.page_link("views/backtest.py", label="Research stock & ETF allocation rules", icon=":material/science:")
-
-header_cols = st.columns([2, 4, 1.2])
-selected_index = header_cols[0].selectbox("Select Index", list(INDEX_SYMBOLS.keys()))
-if header_cols[2].button("🔄 Refresh Data"):
-    st.cache_data.clear()
-    st.rerun()
-
-with st.spinner(f"Fetching option data for {selected_index}..."):
-    raw_data, source, underlying_price = fetch_option_data(selected_index)
-
-if source == "Error" or raw_data is None or underlying_price is None:
-    st.error("Could not fetch option data from any source. The APIs may be down or the symbol is unavailable. Please try again later.")
-    st.stop()
-
-if source == "NSE":
-    st.markdown(f'<div class="success-message">✅ Loaded live data from NSE at {time.strftime("%H:%M:%S")}</div>', unsafe_allow_html=True)
-else:
-    st.markdown(f'<div class="warning-message">⚠️ Loaded fallback data from yfinance at {time.strftime("%H:%M:%S")} (Live NSE data was unavailable)</div>', unsafe_allow_html=True)
-
-if source == "NSE":
-    expiry_dates = raw_data.get('records', {}).get('expiryDates', [])
-    expiry_format, display_format = '%d-%b-%Y', '%d-%b-%Y'
-else: # yfinance
-    expiry_dates = raw_data["expiryDates"]
-    expiry_format, display_format = '%Y-%m-%d', '%d-%b-%Y'
-
-if not expiry_dates:
-    st.warning("No expiry dates found for this index.")
-    st.stop()
-    
-display_expiries = [datetime.strptime(d, expiry_format).strftime(display_format) for d in expiry_dates]
-raw_to_display_map = dict(zip(expiry_dates, display_expiries))
-
-selected_display_expiry = header_cols[1].selectbox("Select Expiry Date", display_expiries)
-selected_raw_expiry = [d for d, display_d in raw_to_display_map.items() if display_d == selected_display_expiry][0]
-
-if source == "NSE":
-    # option-chain-v3 serves a single expiry per request, so refetch for the
-    # user's selection (cached per index+expiry).
-    raw_data, source, underlying_price = fetch_option_data(selected_index, selected_raw_expiry)
-    if source != "NSE" or raw_data is None or underlying_price is None:
-        st.error(f"Could not fetch option data for expiry {selected_display_expiry}. Please try another expiry.")
-        st.stop()
-    df = process_nse_data(raw_data, selected_raw_expiry, underlying_price)
-else: # yfinance
-    try:
-        chain = yf.Ticker(INDEX_SYMBOLS[selected_index]["yf"]).option_chain(selected_raw_expiry)
-    except Exception:
-        st.warning("The selected option expiry is unavailable from Yahoo Finance. Try another expiry or refresh later.")
-        st.stop()
-    df = process_yfinance_data(chain, selected_raw_expiry, underlying_price)
-
-tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "🎛️ Strategy & Greeks", "📚 Trading Tips"])
-
-with tab1:
-    create_summary_metrics(df, underlying_price)
-    plot_oi_and_iv_charts(df, underlying_price)
-
-with tab2:
-    show_trading_insights(df, underlying_price)
-    st.markdown("---")
-    find_strategic_options(df, underlying_price)
-    st.markdown("---")
-    with st.expander("🔬 View Full Option Chain Data with Greeks", expanded=False):
-        st.dataframe(df.style.format("{:,.2f}"), use_container_width=True)
-    
-with tab3:
-    st.markdown("""
-    ### 📘 Positional Weekly Options Strategy Guide
-
-    This tool is designed to support a specific strategy: entering a positional trade on a **Tuesday or Wednesday** for the **next week's expiry**, primarily banking on the **Max Pain Theory**.
-
-    **✅ Entry Checklist (Tuesday/Wednesday):**
-    1.  **Select Your Intended Expiry:** The nearest available expiry appears first. Choose the date that matches your intended horizon.
-    2.  **Check Market Sentiment (Dashboard Tab):** Is the PCR bullish (>1.2) or bearish (<0.7)? This sets your initial directional bias.
-    3.  **Analyze IV Environment (Strategy Tab):**
-        - **Low IV (<12%)**: Favorable for buying options (they are cheaper).
-        - **High IV (>25%)**: Options are expensive. Be cautious; consider strategies that benefit from falling IV (e.g., credit spreads).
-    4.  **Identify Key Levels (Dashboard Tab):**
-        - **Max Pain**: This is the theoretical price where option writers (sellers) are most profitable. The market may gravitate towards this level by expiry.
-        - **Key Support/Resistance**: These are strong levels indicated by high Put and Call OI, respectively.
-    5.  **Consult the Strategy Dashboard (Strategy Tab):**
-        - If you are bullish and the spot price is below the Max Pain level, consider the "Top Calls".
-        - If you are bearish and the spot price is above the Max Pain level, consider the "Top Puts".
-        - This dashboard helps you find options with a good balance of directional exposure (Delta) and low time decay (Theta).
-    6.  **Review the Greeks (Full Data Table):**
-        - **Delta:** How much the option price moves for a ₹1 move in the index.
-        - **Theta:** How much value the option loses per day. **This is your primary cost as a positional buyer.**
-        - **Vega:** Sensitivity to Implied Volatility.
-
-    **🚨 Risk Management:**
-    - **Stop-Loss:** Always set a stop-loss on your premium, typically 25-30%.
-    - **Time Decay (Theta):** This strategy avoids the last few days of the expiry week when Theta decay is most rapid.
-    - **Profit Target:** Aim for a risk-reward ratio of at least 1:2.
-    """)
+index_chain, futures_options = st.tabs(
+    ["Index option chain", "Futures & Commodity Options (Black-76)"],
+    on_change="rerun", key="options_tab",
+)
+if index_chain.open:
+    with index_chain:
+        render_index_options()
+if futures_options.open:
+    with futures_options:
+        render_black76()
