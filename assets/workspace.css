@@ -16,15 +16,34 @@
 [data-testid="stHeader"] { background: transparent; }
 [data-testid="stCaptionContainer"] { opacity: 1; }
 [data-testid="stSidebar"] { border-right: 1px solid var(--pp-line); }
-[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 1.4rem; }
-.pp-brand { display: flex; align-items: center; gap: 12px; padding: 0 0 23px; }
+[data-testid="stSidebarContent"] { --pp-sidebar-header-height: 3.75rem; }
+[data-testid="stSidebarHeader"] { min-height: var(--pp-sidebar-header-height); }
+[data-testid="stSidebar"][aria-expanded="true"] [data-testid="stSidebarCollapseButton"] { visibility: visible; }
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0; }
+/* Use the native header row while leaving its collapse button in place. */
+[data-testid="stSidebarContent"] [data-testid="stLayoutWrapper"]:has(> .st-key-workspace_brand) {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 1.25rem 3.75rem;
+  width: auto;
+  height: var(--pp-sidebar-header-height);
+  container-type: inline-size;
+  pointer-events: none;
+}
+[data-testid="stSidebarContent"] .st-key-workspace_brand { justify-content: center; }
+.pp-brand { display: flex; align-items: center; gap: 12px; }
 .pp-brand-mark {
-  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
+  width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
   color: #08251f; background: linear-gradient(140deg, #63e9c9, #25bba2); flex-shrink: 0;
   font-size: 19px; font-weight: 750; letter-spacing: -1.5px;
 }
 .pp-brand strong { display: block; color: #edf3fa; font-size: 17px; font-weight: 650; letter-spacing: -.5px; }
-.pp-brand span { display: block; color: #7c8fa5; font-size: 9px; letter-spacing: 1.6px; margin-top: 4px; }
+.pp-brand span { display: block; color: #7c8fa5; font-size: 9px; letter-spacing: 1.6px; margin-top: 2px; }
+@container (max-width: 10.5rem) {
+  .pp-brand { gap: 8px; }
+  .pp-brand-mark { width: 30px; height: 30px; font-size: 16px; }
+  .pp-brand span { display: none; }
+}
 .pp-eyebrow {
   color: #8297ae; font-size: 12px; font-weight: 650; letter-spacing: 1.5px; text-transform: uppercase;
 }

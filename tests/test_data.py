@@ -123,3 +123,38 @@ def test_top100_benchmark_weights_returns_rather_than_share_prices(monkeypatch):
     prices = pd.DataFrame({'A': [10., 20., 10.], 'B': [500., 500., 1000.]}, index=pd.bdate_range('2025-01-01', periods=3))
     monkeypatch.setattr(data, '_fetch_from_yfinance', lambda *a, **k: prices)
     assert data.get_top100us_index('2025-01-01', '2025-01-03').tolist() == pytest.approx([1, 1.5, 1.875])
+
+
+def test_yahoo_retries_only_missing_symbols_with_adjusted_prices(monkeypatch):
+    import pandas as pd
+    from common import data
+    dates = pd.bdate_range('2025-01-01', periods=3)
+    calls = []
+
+    def download(tickers, **kwargs):
+        calls.append((list(tickers), kwargs))
+        close = (pd.DataFrame({'AAPL': [100., 101., 102.], 'MSFT': [float('nan')] * 3}, index=dates)
+                 if len(calls) == 1 else pd.DataFrame({'MSFT': [400., 401., 402.]}, index=dates))
+        return pd.concat({'Close': close}, axis=1)
+
+    monkeypatch.setattr(data.yf, 'download', download)
+    result = data.get_price_data(['AAPL', 'MSFT'], '2025-01-01', '2025-01-03', adjusted=True)
+    assert result.columns.tolist() == ['AAPL', 'MSFT']
+    assert result['MSFT'].tolist() == [400., 401., 402.]
+    assert calls[1][0] == ['MSFT']
+    assert calls[1][1]['threads'] is False
+    assert all(call[1]['auto_adjust'] for call in calls)
+
+
+def test_partial_price_results_are_not_cached(monkeypatch):
+    import pandas as pd
+    from common import data
+    calls = []
+    def fetch(*args, **kwargs):
+        calls.append(1)
+        return pd.DataFrame({'AAPL': [100.]} if len(calls) == 1 else {'AAPL': [100.], 'MSFT': [400.]})
+    monkeypatch.setattr(data, '_fetch_from_yfinance', fetch)
+    assert list(data.get_price_data(['AAPL', 'MSFT'], '2025-01-01', '2025-01-03', adjusted=True)) == ['AAPL']
+    assert list(data.get_price_data(['AAPL', 'MSFT'], '2025-01-01', '2025-01-03', adjusted=True)) == ['AAPL', 'MSFT']
+    data.get_price_data(['AAPL', 'MSFT'], '2025-01-01', '2025-01-03', adjusted=True)
+    assert len(calls) == 2
