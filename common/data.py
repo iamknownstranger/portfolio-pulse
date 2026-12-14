@@ -66,11 +66,7 @@ def _yf_download_with_retry(tickers, start, end, max_retries=3, retry_delay=5, a
     return None
 
 
-def _fetch_from_yfinance(tickers, start, end, max_retries=3, retry_delay=5, adjusted=False):
-    """Fetch close prices from Yahoo Finance with rate-limit retries."""
-    raw = _yf_download_with_retry(
-        tickers, start, end, max_retries, retry_delay, adjusted=adjusted,
-    )
+def _extract_yahoo_closes(raw, tickers):
     if raw is None or raw.empty or "Close" not in raw:
         return pd.DataFrame()
     df_yf = raw["Close"]
@@ -79,6 +75,23 @@ def _fetch_from_yfinance(tickers, start, end, max_retries=3, retry_delay=5, adju
     df_yf = df_yf.copy()
     df_yf.index = pd.to_datetime(df_yf.index, utc=True).tz_convert(None).normalize()
     return df_yf.dropna(axis=1, how="all")
+
+
+def _fetch_from_yfinance(tickers, start, end, max_retries=3, retry_delay=5, adjusted=False):
+    """Fetch closes and retry symbols that Yahoo silently omitted from a batch."""
+    tickers = [tickers] if isinstance(tickers, str) else list(tickers)
+    raw = _yf_download_with_retry(tickers, start, end, max_retries, retry_delay, adjusted=adjusted)
+    prices = _extract_yahoo_closes(raw, tickers)
+    missing = [ticker for ticker in tickers if ticker not in prices.columns]
+    if missing:
+        # yfinance can return a successful frame with individual failures instead
+        # of raising. Retry only those symbols, serially, with the same adjustment.
+        retry = _yf_download_with_retry(missing, start, end, max_retries, retry_delay,
+                                        adjusted=adjusted, threads=False)
+        recovered = _extract_yahoo_closes(retry, missing)
+        if not recovered.empty:
+            prices = pd.concat([prices, recovered], axis=1)
+    return prices.reindex(columns=[ticker for ticker in tickers if ticker in prices.columns])
 
 
 OHLCV_FIELDS = ("Close", "High", "Low", "Volume")
@@ -136,8 +149,13 @@ def get_ohlcv_data(tickers, start, end):
     return _fetch_ohlcv_from_yfinance(tickers, start, end)
 
 
+class _IncompletePrices(Exception):
+    def __init__(self, prices):
+        self.prices = prices
+
+
 @st.cache_data(ttl=3600)
-def get_price_data(tickers, start, end, adjusted=False):
+def _cached_price_data(tickers, start, end, adjusted=False):
     """Historical close prices over an inclusive date range.
 
     Raw prices use DuckDB only for complete local coverage; adjusted prices
@@ -149,7 +167,10 @@ def get_price_data(tickers, start, end, adjusted=False):
     # The local store has no adjustment metadata. Mixing its raw closes with
     # dividend/split-adjusted observations would corrupt portfolio returns.
     if adjusted:
-        return _fetch_from_yfinance(tickers, start, end, adjusted=True)
+        prices = _fetch_from_yfinance(tickers, start, end, adjusted=True)
+        if not set(tickers).issubset(prices.columns):
+            raise _IncompletePrices(prices)
+        return prices
     try:
         df = _fetch_from_duckdb(tickers, start, end)
         if not df.empty and set(tickers).issubset(df.columns):
@@ -165,7 +186,21 @@ def get_price_data(tickers, start, end, adjusted=False):
         pass
     except Exception as e:
         st.warning(f"DuckDB data fetch failed: {e}. Falling back to yfinance.")
-    return _fetch_from_yfinance(tickers, start, end)
+    prices = _fetch_from_yfinance(tickers, start, end)
+    if not set(tickers).issubset(prices.columns):
+        raise _IncompletePrices(prices)
+    return prices
+
+
+def get_price_data(tickers, start, end, adjusted=False):
+    """Return prices; don't cache partial provider failures as successful results."""
+    try:
+        return _cached_price_data(tickers, start, end, adjusted)
+    except _IncompletePrices as exc:
+        return exc.prices
+
+
+get_price_data.clear = _cached_price_data.clear
 
 
 @st.cache_data(ttl=3600)
